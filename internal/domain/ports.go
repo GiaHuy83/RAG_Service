@@ -1,0 +1,47 @@
+package domain
+
+import "context"
+
+// ChatRequest is the provider-agnostic LLM completion input.
+type ChatRequest struct {
+	Model        string
+	SystemPrompt string
+	Messages     []ChatMessage
+	Temperature  float64
+}
+
+// ChatResult is the provider-agnostic LLM response.
+type ChatResult struct {
+	Content string
+	Model   string
+}
+
+// AIProvider is the Hexagonal Port implemented by Gemini, OpenAI, Claude, and OpenAI-Compatible adapters.
+type AIProvider interface {
+	Name() string
+	SupportsEmbed() bool
+	Chat(ctx context.Context, req ChatRequest) (*ChatResult, error)
+	Embed(ctx context.Context, text string) ([]float32, error)
+}
+
+// RAGRepository is the persistence & vector retrieval Port backed by Supabase PostgreSQL + pgvector
+// (`rag` schema) or an in-memory cosine+keyword store for unit tests.
+type RAGRepository interface {
+	Ping(ctx context.Context) error
+
+	SaveDocumentWithChunks(ctx context.Context, doc *Document, chunks []Chunk) error
+	GetDocument(ctx context.Context, id string) (*Document, error)
+	ListDocuments(ctx context.Context, namespace, search string, limit, offset int) ([]*Document, int64, error)
+	ListDocumentChunks(ctx context.Context, documentID string) ([]Chunk, error)
+	DeleteDocument(ctx context.Context, id string) error
+	GetStats(ctx context.Context) (*RAGStats, error)
+
+	// HybridSearch performs pgvector cosine similarity + PostgreSQL tsvector full-text search
+	// merged with Reciprocal Rank Fusion (RRF). If queryEmbedding is nil/empty, runs keyword FTS.
+	HybridSearch(ctx context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]RetrievedChunk, error)
+
+	// Dynamic AI Provider Configs
+	UpsertProviderConfig(ctx context.Context, rec ProviderConfigRecord) error
+	GetProviderConfig(ctx context.Context, provider string) (*ProviderConfigRecord, error)
+	ListProviderConfigs(ctx context.Context) ([]ProviderConfigRecord, error)
+}

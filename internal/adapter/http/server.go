@@ -1,0 +1,230 @@
+package httpserver
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"rag-service/internal/domain"
+	"rag-service/internal/service"
+)
+
+const maxBodyBytes = 10 << 20 // 10 MiB for document ingestion
+
+type Server struct {
+	svc     *service.RAGService
+	apiKeys []string
+	logger  *slog.Logger
+	mux     *http.ServeMux
+}
+
+func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		svc:     svc,
+		apiKeys: apiKeys,
+		logger:  logger,
+		mux:     http.NewServeMux(),
+	}
+
+	s.mux.HandleFunc("GET /health", s.handleHealth)
+	s.mux.Handle("POST /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleIngestDocument)))
+	s.mux.Handle("GET /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleListDocuments)))
+	s.mux.Handle("GET /api/v1/documents/{id}/chunks", s.requireAPIKey(http.HandlerFunc(s.handleListChunks)))
+	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
+	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKey(http.HandlerFunc(s.handleSearch)))
+	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKey(http.HandlerFunc(s.handleQuery)))
+
+	return s
+}
+
+func (s *Server) MountMCP(handler http.Handler) {
+	if handler != nil {
+		s.mux.Handle("/mcp", handler)
+	}
+}
+
+func (s *Server) MountConsole(handler http.Handler) {
+	if handler != nil {
+		s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/console", http.StatusFound)
+		})
+		s.mux.Handle("/console", handler)
+		s.mux.Handle("/console/", handler)
+	}
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) requireAPIKey(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if provided == "" || !s.validAPIKey(provided) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid X-API-Key")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) validAPIKey(provided string) bool {
+	pb := []byte(provided)
+	for _, k := range s.apiKeys {
+		if subtle.ConstantTimeCompare(pb, []byte(k)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.HealthCheck(r.Context()); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unhealthy", "error": err.Error()})
+		return
+	}
+	defChat, defEmbed := s.svc.Defaults()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"providers":     s.svc.ActiveProviders(),
+		"default_chat":  defChat,
+		"default_embed": defEmbed,
+	})
+}
+
+func (s *Server) handleIngestDocument(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
+		return
+	}
+	var req domain.IngestDocumentRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON payload")
+		return
+	}
+	doc, err := s.svc.IngestDocument(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, doc)
+}
+
+func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	items, total, err := s.svc.ListDocuments(r.Context(), q.Get("namespace"), q.Get("search"), limit, offset)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if items == nil {
+		items = []*domain.Document{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+}
+
+func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	chunks, err := s.svc.ListDocumentChunks(r.Context(), id)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if chunks == nil {
+		chunks = []domain.Chunk{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": chunks})
+}
+
+func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.svc.DeleteDocument(r.Context(), id); err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read body")
+		return
+	}
+	var req domain.SearchRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
+		return
+	}
+	hits, mode, embedProv, err := s.svc.Search(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if hits == nil {
+		hits = []domain.RetrievedChunk{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"retrieval_mode": mode,
+		"embed_provider": embedProv,
+		"items":          hits,
+	})
+}
+
+func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read body")
+		return
+	}
+	var req domain.QueryRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
+		return
+	}
+	resp, err := s.svc.Query(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) mapError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+	case errors.Is(err, domain.ErrUnauthorized):
+		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, domain.ErrDocumentNotFound):
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, domain.ErrProviderNotFound), errors.Is(err, domain.ErrEmbeddingNotReady):
+		writeError(w, http.StatusBadRequest, "provider_not_configured", err.Error())
+	case errors.Is(err, domain.ErrProviderFailure):
+		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
+	default:
+		s.logger.Error("unhandled server error", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
+}

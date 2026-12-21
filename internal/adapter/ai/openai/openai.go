@@ -1,0 +1,143 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"rag-service/internal/domain"
+)
+
+type Config struct {
+	ProviderName string // "openai" or "openai_compat" (OpenRouter / Groq / DeepSeek / Ollama)
+	BaseURL      string
+	APIKey       string
+	ChatModel    string
+	EmbedModel   string
+}
+
+// Adapter implements domain.AIProvider for OpenAI and OpenAI-Compatible APIs.
+type Adapter struct {
+	cfg        Config
+	httpClient *http.Client
+}
+
+func New(cfg Config, httpClient *http.Client) *Adapter {
+	if cfg.ProviderName == "" {
+		cfg.ProviderName = "openai"
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = "https://api.openai.com/v1"
+	}
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.ChatModel == "" {
+		cfg.ChatModel = "gpt-4o-mini"
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 45 * time.Second}
+	}
+	return &Adapter{cfg: cfg, httpClient: httpClient}
+}
+
+func (a *Adapter) Name() string        { return a.cfg.ProviderName }
+func (a *Adapter) SupportsEmbed() bool { return strings.TrimSpace(a.cfg.EmbedModel) != "" && a.cfg.APIKey != "" }
+
+func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.ChatResult, error) {
+	model := req.Model
+	if model == "" {
+		model = a.cfg.ChatModel
+	}
+
+	msgs := make([]map[string]string, 0, len(req.Messages)+1)
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": req.SystemPrompt})
+	}
+	for _, m := range req.Messages {
+		role := "user"
+		if strings.EqualFold(m.Role, "assistant") {
+			role = "assistant"
+		}
+		msgs = append(msgs, map[string]string{"role": role, "content": m.Content})
+	}
+
+	payload := map[string]any{
+		"model":       model,
+		"messages":    msgs,
+		"temperature": req.Temperature,
+	}
+
+	raw, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+
+	resp, err := a.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s chat error: %v", domain.ErrProviderFailure, a.cfg.ProviderName, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("%w: %s HTTP %d: %s", domain.ErrProviderFailure, a.cfg.ProviderName, resp.StatusCode, string(respBytes))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return nil, fmt.Errorf("%w: %s returned empty choices", domain.ErrProviderFailure, a.cfg.ProviderName)
+	}
+	return &domain.ChatResult{Content: parsed.Choices[0].Message.Content, Model: model}, nil
+}
+
+func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
+	if !a.SupportsEmbed() {
+		return nil, domain.ErrEmbeddingNotReady
+	}
+	payload := map[string]any{
+		"model":      a.cfg.EmbedModel,
+		"input":      text,
+		"dimensions": domain.EmbeddingDimension,
+	}
+	raw, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/embeddings", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+
+	resp, err := a.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s embed error: %v", domain.ErrProviderFailure, a.cfg.ProviderName, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("%w: %s embed HTTP %d: %s", domain.ErrProviderFailure, a.cfg.ProviderName, resp.StatusCode, string(respBytes))
+	}
+
+	var parsed struct {
+		Data []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Data) == 0 {
+		return nil, fmt.Errorf("%w: %s embed returned empty vector", domain.ErrProviderFailure, a.cfg.ProviderName)
+	}
+	return parsed.Data[0].Embedding, nil
+}

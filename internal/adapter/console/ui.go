@@ -1,0 +1,506 @@
+package console
+
+const consoleHTML = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAG Service Console</title>
+  <style>
+    :root {
+      --bg: #0b0f19; --surface: #121826; --surface-2: #1a2235;
+      --border: #263149; --text: #e6edf7; --muted: #8b9bb4;
+      --accent: #3b82f6; --accent-hover: #2563eb; --green: #10b981;
+      --amber: #f59e0b; --red: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; min-height: 100vh; }
+    .hidden { display: none !important; }
+    button { cursor: pointer; border: none; border-radius: 8px; font-weight: 600; font-size: 13px; padding: 8px 14px; transition: background 0.15s; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+    .btn-danger { background: rgba(239,68,68,0.15); color: #fca5a5; border: 1px solid rgba(239,68,68,0.35); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    input, select, textarea { width: 100%; background: #0d1320; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-size: 13px; outline: none; }
+    textarea { min-height: 120px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+
+    #login-screen { display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }
+    .login-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 32px; box-shadow: 0 20px 50px rgba(0,0,0,0.4); }
+    .login-card h1 { font-size: 20px; margin-bottom: 6px; }
+    .login-card p { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+    .form-group { margin-bottom: 13px; }
+    .form-group label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 500; }
+
+    header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .nav-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+    .nav-tab { background: transparent; color: var(--muted); padding: 8px 14px; border-radius: 8px; }
+    .nav-tab.active { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+    main { max-width: 1280px; margin: 0 auto; padding: 24px; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 22px; }
+    .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .kpi-val { font-size: 24px; font-weight: 700; }
+
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 20px; }
+    .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: rgba(16,185,129,0.16); color: #34d399; }
+
+    .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .provider-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .provider-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .toggle-row { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 8px; }
+    .toggle-row input[type=checkbox] { width: 16px; height: 16px; }
+
+    .chat-box { background: #0d1320; border: 1px solid var(--border); border-radius: 10px; padding: 16px; min-height: 220px; max-height: 460px; overflow-y: auto; margin-bottom: 14px; }
+    .msg { margin-bottom: 14px; padding: 12px 14px; border-radius: 10px; font-size: 13.5px; white-space: pre-wrap; }
+    .msg-user { background: rgba(59,130,246,0.18); border: 1px solid rgba(59,130,246,0.35); }
+    .msg-ai { background: var(--surface-2); border: 1px solid var(--border); }
+    .citation-card { background: #0d1320; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 8px; font-size: 12px; }
+
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
+    .modal { width: 100%; max-width: 720px; max-height: 90vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    pre { background: #0d1320; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; }
+    .toast { position: fixed; right: 20px; bottom: 20px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); padding: 11px 16px; border-radius: 10px; font-size: 13px; z-index: 100; }
+  </style>
+</head>
+<body>
+  <div id="login-screen">
+    <div class="login-card">
+      <h1>RAG Service Console</h1>
+      <p>Đăng nhập bằng <code>X-API-Key</code> để nạp tài liệu (Chunking + pgvector Embedding), cấu hình AI Key (Gemini / OpenAI / Claude) và hỏi đáp RAG.</p>
+      <div class="form-group">
+        <label>API Key (API_KEYS)</label>
+        <input id="login-key" type="password" placeholder="Nhập API key..." />
+      </div>
+      <div id="login-err" style="color:#f87171;font-size:12px;margin-bottom:10px;" class="hidden"></div>
+      <button class="btn-primary" style="width:100%" onclick="login()">Đăng nhập Console</button>
+    </div>
+  </div>
+
+  <div id="app-shell" class="hidden">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>RAG Service Console</span>
+        <span id="schema-badge" class="badge">schema: rag (pgvector)</span>
+      </div>
+      <div class="nav-tabs">
+        <button class="nav-tab active" data-tab="chat" onclick="switchTab('chat')">RAG Playground</button>
+        <button class="nav-tab" data-tab="docs" onclick="switchTab('docs')">Tài liệu &amp; Chunks</button>
+        <button class="nav-tab" data-tab="providers" onclick="switchTab('providers')">Cổng nhập Key AI</button>
+        <button class="nav-tab" data-tab="mcp" onclick="switchTab('mcp')">MCP &amp; Tích hợp</button>
+      </div>
+      <button class="btn-secondary btn-sm" onclick="logout()">Đăng xuất</button>
+    </header>
+
+    <main>
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Tài liệu đã nạp</div><div class="kpi-val" id="kpi-docs">0</div></div>
+        <div class="kpi-card"><div class="kpi-label">Tổng Chunks</div><div class="kpi-val" style="color:var(--accent)" id="kpi-chunks">0</div></div>
+        <div class="kpi-card"><div class="kpi-label">Chunks có Vector (768d)</div><div class="kpi-val" style="color:var(--green)" id="kpi-emb">0</div></div>
+        <div class="kpi-card"><div class="kpi-label">Chat / Embed mặc định</div><div class="kpi-val" style="font-size:15px" id="kpi-defs">—</div></div>
+      </div>
+
+      <!-- TAB 1: RAG Playground -->
+      <section id="tab-chat">
+        <div class="panel">
+          <div class="toolbar">
+            <div style="display:flex;gap:10px;flex-wrap:wrap;flex:1">
+              <select id="q-provider" style="max-width:200px">
+                <option value="">AI mặc định</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="claude">Anthropic Claude</option>
+                <option value="openai_compat">OpenAI-Compatible</option>
+              </select>
+              <input id="q-namespace" value="default" placeholder="Namespace" style="max-width:160px" />
+              <input id="q-topk" type="number" value="5" min="1" max="20" style="max-width:90px" title="Top-K chunks" />
+            </div>
+            <button class="btn-secondary btn-sm" onclick="clearChat()">Xóa hội thoại</button>
+          </div>
+
+          <div id="chat-box" class="chat-box">
+            <div style="color:var(--muted);font-size:13px;">Nhập câu hỏi bên dưới để hệ thống thực hiện <strong>Hybrid Retrieval (pgvector Cosine + Full-Text RRF)</strong> và trả lời kèm trích dẫn [1], [2]...</div>
+          </div>
+
+          <div style="display:flex;gap:10px">
+            <input id="q-input" placeholder="Hỏi bất cứ điều gì về tài liệu đã nạp..." onkeydown="if(event.key==='Enter') runQuery()" />
+            <button class="btn-primary" onclick="runQuery()" id="btn-ask">Hỏi RAG</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Documents & Chunks -->
+      <section id="tab-docs" class="hidden">
+        <div class="panel">
+          <div class="toolbar">
+            <h3>Kho Tài liệu (Heading-Aware Recursive Chunking + pgvector)</h3>
+            <div style="display:flex;gap:8px">
+              <button class="btn-secondary" onclick="loadDocs()">Làm mới</button>
+              <button class="btn-primary" onclick="openIngestModal()">+ Nạp tài liệu mới</button>
+            </div>
+          </div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Tiêu đề</th><th>Namespace</th><th>Chunks (Size/Overlap)</th><th>Embed AI</th><th>Thao tác</th></tr>
+              </thead>
+              <tbody id="docs-tbody">
+                <tr><td colspan="6" style="text-align:center;color:var(--muted)">Chưa có tài liệu nào.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: AI Providers -->
+      <section id="tab-providers" class="hidden">
+        <div style="margin-bottom:16px;color:var(--muted);font-size:13px;">
+          Nhập API Key cho <strong>Google Gemini</strong>, <strong>OpenAI</strong>, <strong>Anthropic Claude</strong>, hoặc <strong>OpenAI-Compatible</strong> (OpenRouter, Groq, DeepSeek, Ollama). Chọn AI mặc định cho <strong>Chat</strong> và <strong>Embedding (768-dim pgvector)</strong> rồi bấm Lưu để <strong>hot-reload ngay lập tức</strong>.
+        </div>
+        <div id="provider-grid" class="provider-grid"></div>
+      </section>
+
+      <!-- TAB 4: MCP -->
+      <section id="tab-mcp" class="hidden">
+        <div class="panel">
+          <h3 style="margin-bottom:10px;">Kết nối AI Agent qua Streamable HTTP MCP</h3>
+          <pre id="mcp-snippet"></pre>
+        </div>
+        <div class="panel">
+          <h3 style="margin-bottom:10px;">Ví dụ gọi API Nạp tài liệu &amp; Hỏi RAG</h3>
+          <pre id="curl-snippet"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Ingest Modal -->
+  <div id="ingest-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Nạp tài liệu vào Knowledge Base</h3>
+        <button class="btn-secondary btn-sm" onclick="closeModal('ingest-modal')">Đóng</button>
+      </div>
+      <div class="form-group">
+        <label>Tải file từ máy (.md, .txt, .csv, .json) — tự điền nội dung</label>
+        <input type="file" accept=".md,.txt,.csv,.json" onchange="readFileIntoForm(event)" />
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>Tiêu đề tài liệu</label><input id="in-title" placeholder="Chính sách đổi trả 2026" /></div>
+        <div class="form-group"><label>Namespace</label><input id="in-ns" value="default" /></div>
+      </div>
+      <div class="row-2">
+        <div class="form-group"><label>Chunk Size (ký tự)</label><input id="in-size" type="number" value="800" /></div>
+        <div class="form-group"><label>Chunk Overlap (ký tự)</label><input id="in-overlap" type="number" value="150" /></div>
+      </div>
+      <div class="form-group">
+        <label>Nội dung tài liệu (hỗ trợ Markdown # heading để chunk giữ ngữ cảnh)</label>
+        <textarea id="in-content" placeholder="# Chương 1: Quy định chung&#10;Nội dung tài liệu..."></textarea>
+      </div>
+      <button class="btn-primary" style="width:100%" id="btn-ingest" onclick="submitIngest()">Chunking + Embedding &amp; Lưu vào Supabase</button>
+    </div>
+  </div>
+
+  <!-- Chunks Inspector Modal -->
+  <div id="chunks-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="chunks-title">Danh sách Chunks</h3>
+        <button class="btn-secondary btn-sm" onclick="closeModal('chunks-modal')">Đóng</button>
+      </div>
+      <div id="chunks-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const PROVIDER_META = {
+      gemini: {
+        title: "Google Gemini (Chat + 768d Embed)",
+        supportsEmbed: true,
+        fields: [
+          { key: "api_key", label: "Gemini API Key (AIza...)", secret: true },
+          { key: "chat_model", label: "Chat Model (vd: gemini-2.5-flash)", secret: false },
+          { key: "embed_model", label: "Embed Model (text-embedding-004)", secret: false },
+          { key: "base_url", label: "Base URL", secret: false }
+        ]
+      },
+      openai: {
+        title: "OpenAI (Chat + 768d Embed)",
+        supportsEmbed: true,
+        fields: [
+          { key: "api_key", label: "OpenAI API Key (sk-...)", secret: true },
+          { key: "chat_model", label: "Chat Model (vd: gpt-4o-mini)", secret: false },
+          { key: "embed_model", label: "Embed Model (text-embedding-3-small)", secret: false },
+          { key: "base_url", label: "Base URL", secret: false }
+        ]
+      },
+      claude: {
+        title: "Anthropic Claude (Chat)",
+        supportsEmbed: false,
+        fields: [
+          { key: "api_key", label: "Anthropic API Key (sk-ant-...)", secret: true },
+          { key: "chat_model", label: "Chat Model (vd: claude-3-5-sonnet-latest)", secret: false },
+          { key: "base_url", label: "Base URL", secret: false }
+        ]
+      },
+      openai_compat: {
+        title: "OpenAI-Compatible (OpenRouter / Groq / Ollama)",
+        supportsEmbed: true,
+        fields: [
+          { key: "base_url", label: "Base URL (vd: https://openrouter.ai/api/v1)", secret: false },
+          { key: "api_key", label: "API Key", secret: true },
+          { key: "chat_model", label: "Chat Model", secret: false },
+          { key: "embed_model", label: "Embed Model (tuỳ chọn)", secret: false }
+        ]
+      }
+    };
+
+    let apiKey = sessionStorage.getItem("rag_api_key") || "";
+    let overviewData = null;
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.remove("hidden");
+      setTimeout(() => el.classList.add("hidden"), 3500);
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const headers = Object.assign({ "X-API-Key": apiKey }, opts.headers || {});
+      const res = await fetch(url, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error?.message || data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    async function login() {
+      const key = document.getElementById("login-key").value.trim();
+      const errEl = document.getElementById("login-err");
+      errEl.classList.add("hidden");
+      if (!key) { errEl.textContent = "Vui lòng nhập API Key"; errEl.classList.remove("hidden"); return; }
+      apiKey = key;
+      try {
+        await loadOverview();
+        sessionStorage.setItem("rag_api_key", apiKey);
+        document.getElementById("login-screen").classList.add("hidden");
+        document.getElementById("app-shell").classList.remove("hidden");
+        loadDocs(); loadProviders();
+      } catch (e) {
+        apiKey = "";
+        errEl.textContent = "Đăng nhập thất bại: " + e.message;
+        errEl.classList.remove("hidden");
+      }
+    }
+
+    function logout() { sessionStorage.removeItem("rag_api_key"); location.reload(); }
+
+    function switchTab(name) {
+      ["chat", "docs", "providers", "mcp"].forEach(t => {
+        document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
+      });
+      document.querySelectorAll(".nav-tab").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === name));
+      if (name === "docs") loadDocs();
+      if (name === "providers") loadProviders();
+      if (name === "mcp") renderMCPSnippets();
+    }
+
+    async function loadOverview() {
+      overviewData = await apiFetch("/console/api/overview");
+      const st = overviewData.stats || {};
+      document.getElementById("kpi-docs").textContent = st.document_count || 0;
+      document.getElementById("kpi-chunks").textContent = st.chunk_count || 0;
+      document.getElementById("kpi-emb").textContent = st.embedded_chunks || 0;
+      document.getElementById("kpi-defs").textContent = (overviewData.default_chat || "chưa bật") + " / " + (overviewData.default_embed || "FTS");
+      renderMCPSnippets();
+    }
+
+    function clearChat() {
+      document.getElementById("chat-box").innerHTML = '<div style="color:var(--muted);font-size:13px;">Hội thoại đã được làm mới.</div>';
+    }
+
+    async function runQuery() {
+      const q = document.getElementById("q-input").value.trim();
+      if (!q) return;
+      const box = document.getElementById("chat-box");
+      box.innerHTML += '<div class="msg msg-user"><strong>Bạn:</strong> ' + escapeHTML(q) + '</div>';
+      document.getElementById("q-input").value = "";
+      const btn = document.getElementById("btn-ask");
+      btn.disabled = true; btn.textContent = "Đang truy xuất...";
+      try {
+        const res = await apiFetch("/api/v1/rag/query", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: q,
+            provider: document.getElementById("q-provider").value,
+            namespace: document.getElementById("q-namespace").value.trim() || "default",
+            top_k: parseInt(document.getElementById("q-topk").value, 10) || 5
+          })
+        });
+        let citesHTML = "";
+        if (res.citations && res.citations.length) {
+          citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + res.citations.length + ' chunks trích dẫn (' + res.retrieval_mode + ' • ' + res.latency_ms + 'ms)</summary>' +
+            res.citations.map((c, i) => '<div class="citation-card"><strong>[' + (i+1) + '] ' + escapeHTML(c.document_title || c.document_id) + (c.heading ? ' › ' + escapeHTML(c.heading) : '') + '</strong> <span style="color:var(--muted)">(cosine: ' + Number(c.vector_score||0).toFixed(3) + ' | rrf: ' + Number(c.score||0).toFixed(4) + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(c.content) + '</div></div>').join("") +
+            '</details>';
+        }
+        box.innerHTML += '<div class="msg msg-ai"><strong>' + escapeHTML(res.provider + ' / ' + res.model) + ':</strong>\n' + escapeHTML(res.answer) + citesHTML + '</div>';
+        box.scrollTop = box.scrollHeight;
+      } catch (e) {
+        box.innerHTML += '<div class="msg" style="background:rgba(239,68,68,0.15);color:#fca5a5">Lỗi: ' + escapeHTML(e.message) + '</div>';
+      } finally {
+        btn.disabled = false; btn.textContent = "Hỏi RAG";
+      }
+    }
+
+    async function loadDocs() {
+      try {
+        const data = await apiFetch("/api/v1/documents");
+        const tbody = document.getElementById("docs-tbody");
+        if (!data.items || !data.items.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">Chưa có tài liệu nào.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = data.items.map(d => ` + "`" + `<tr>
+          <td class="mono">${d.id}</td>
+          <td><strong>${escapeHTML(d.title)}</strong></td>
+          <td class="mono">${escapeHTML(d.namespace)}</td>
+          <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
+          <td>${d.embed_provider || "FTS only"}</td>
+          <td style="display:flex;gap:6px">
+            <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
+            <button class="btn-danger btn-sm" onclick="deleteDoc('${d.id}')">Xóa</button>
+          </td>
+        </tr>` + "`" + `).join("");
+      } catch (e) { toast("Lỗi tải tài liệu: " + e.message); }
+    }
+
+    async function inspectChunks(id, title) {
+      try {
+        const data = await apiFetch("/api/v1/documents/" + encodeURIComponent(id) + "/chunks");
+        document.getElementById("chunks-title").textContent = "Chunks của: " + title + " (" + (data.items||[]).length + ")";
+        document.getElementById("chunks-list").innerHTML = (data.items||[]).map(c =>
+          '<div class="citation-card"><strong>Chunk #' + c.chunk_index + (c.heading ? ' — ' + escapeHTML(c.heading) : '') + '</strong> <span style="color:var(--muted)">(~' + c.token_estimate + ' tokens)</span><pre style="margin-top:6px">' + escapeHTML(c.content) + '</pre></div>'
+        ).join("");
+        document.getElementById("chunks-modal").classList.remove("hidden");
+      } catch (e) { toast("Lỗi: " + e.message); }
+    }
+
+    async function deleteDoc(id) {
+      if (!confirm("Xóa tài liệu " + id + " và toàn bộ chunks?")) return;
+      try {
+        await apiFetch("/api/v1/documents/" + encodeURIComponent(id), { method: "DELETE" });
+        toast("Đã xóa tài liệu!");
+        loadDocs(); loadOverview();
+      } catch (e) { toast("Lỗi xóa: " + e.message); }
+    }
+
+    function openIngestModal() { document.getElementById("ingest-modal").classList.remove("hidden"); }
+    function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+
+    function readFileIntoForm(ev) {
+      const file = ev.target.files[0];
+      if (!file) return;
+      if (!document.getElementById("in-title").value) document.getElementById("in-title").value = file.name;
+      const reader = new FileReader();
+      reader.onload = () => { document.getElementById("in-content").value = reader.result; };
+      reader.readAsText(file);
+    }
+
+    async function submitIngest() {
+      const btn = document.getElementById("btn-ingest");
+      btn.disabled = true; btn.textContent = "Đang Chunking & Embedding...";
+      try {
+        const res = await apiFetch("/api/v1/documents", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: document.getElementById("in-title").value.trim(),
+            namespace: document.getElementById("in-ns").value.trim() || "default",
+            chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
+            chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150,
+            content: document.getElementById("in-content").value
+          })
+        });
+        closeModal("ingest-modal");
+        toast("Nạp thành công " + res.chunk_count + " chunks (" + (res.embed_provider || "FTS") + ")!");
+        loadDocs(); loadOverview();
+      } catch (e) { toast("Lỗi nạp tài liệu: " + e.message); }
+      finally { btn.disabled = false; btn.textContent = "Chunking + Embedding & Lưu vào Supabase"; }
+    }
+
+    async function loadProviders() {
+      try {
+        const data = await apiFetch("/console/api/providers");
+        const grid = document.getElementById("provider-grid");
+        grid.innerHTML = (data.providers || []).map(p => {
+          const meta = PROVIDER_META[p.provider] || { title: p.provider, fields: [] };
+          const fieldsHTML = meta.fields.map(f => {
+            const val = (p.config && p.config[f.key]) || "";
+            return ` + "`" + `<div class="form-group"><label>${f.label}</label><input id="prov-${p.provider}-${f.key}" type="${f.secret ? "password" : "text"}" value="${val.replace(/"/g, "&quot;")}" placeholder="${f.secret ? "Nhập API key mới (để trống nếu giữ nguyên)" : ""}" /></div>` + "`" + `;
+          }).join("");
+          return ` + "`" + `<div class="provider-card">
+            <div class="provider-head"><strong>${meta.title}</strong></div>
+            <label class="toggle-row"><input id="prov-${p.provider}-enabled" type="checkbox" ${p.enabled ? "checked" : ""} /> <span>Bật provider này</span></label>
+            <label class="toggle-row"><input id="prov-${p.provider}-defchat" type="checkbox" ${p.is_default_chat ? "checked" : ""} /> <span>Đặt làm Default Chat AI</span></label>
+            ${meta.supportsEmbed ? ` + "`<label class=\"toggle-row\"><input id=\"prov-${p.provider}-defembed\" type=\"checkbox\" ${p.is_default_embed ? \"checked\" : \"\"} /> <span>Đặt làm Default Embedding AI (768d)</span></label>`" + ` : ""}
+            ${fieldsHTML}
+            <button class="btn-primary" style="width:100%" onclick="saveProvider('${p.provider}')">Lưu &amp; Hot-Reload ${p.provider.toUpperCase()}</button>
+          </div>` + "`" + `;
+        }).join("");
+      } catch (e) { toast("Lỗi tải AI providers: " + e.message); }
+    }
+
+    async function saveProvider(name) {
+      const meta = PROVIDER_META[name];
+      const enabled = document.getElementById("prov-" + name + "-enabled").checked;
+      const defChat = document.getElementById("prov-" + name + "-defchat").checked;
+      const embEl = document.getElementById("prov-" + name + "-defembed");
+      const defEmbed = embEl ? embEl.checked : false;
+      const cfg = {};
+      meta.fields.forEach(f => { cfg[f.key] = document.getElementById("prov-" + name + "-" + f.key).value.trim(); });
+      try {
+        await apiFetch("/console/api/providers/" + name, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled, is_default_chat: defChat, is_default_embed: defEmbed, config: cfg })
+        });
+        toast("Đã lưu & hot-reload " + name.toUpperCase() + " thành công!");
+        loadProviders(); loadOverview();
+      } catch (e) { toast("Lỗi lưu: " + e.message); }
+    }
+
+    function renderMCPSnippets() {
+      const base = (overviewData && overviewData.app_url) || location.origin;
+      document.getElementById("mcp-snippet").textContent = JSON.stringify({
+        mcpServers: { "rag-service": { url: base + "/mcp", headers: { "X-API-Key": apiKey || "<YOUR_API_KEY>" } } }
+      }, null, 2);
+      document.getElementById("curl-snippet").textContent =
+        "curl -X POST " + base + "/api/v1/rag/query \\\n" +
+        "  -H 'Content-Type: application/json' -H 'X-API-Key: <YOUR_API_KEY>' \\\n" +
+        "  -d '{\"query\":\"Chính sách đổi trả như thế nào?\",\"provider\":\"gemini\",\"namespace\":\"default\",\"top_k\":5}'";
+    }
+
+    function escapeHTML(s) {
+      return String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    }
+
+    if (apiKey) { document.getElementById("login-key").value = apiKey; login(); }
+  </script>
+</body>
+</html>
+`

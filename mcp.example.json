@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rag-service": {
+      "url": "http://localhost:8083/mcp",
+      "headers": {
+        "X-API-Key": "rag-dev-key-change-me"
+      }
+    }
+  }
+}

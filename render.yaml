@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: rag-service
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8083"
+      - key: LOG_FORMAT
+        value: json
+      - key: DB_SCHEMA
+        value: rag
+      - key: DB_AUTO_MIGRATE
+        value: "true"
+      - key: API_KEYS
+        generateValue: true
+      # Reuse the same Supabase PostgreSQL DATABASE_URL:
+      # - key: DATABASE_URL
+      #   sync: false
