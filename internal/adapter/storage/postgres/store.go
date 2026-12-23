@@ -351,11 +351,9 @@ func (s *Store) scanRetrieved(rows *sql.Rows, err error) ([]domain.RetrievedChun
 }
 
 func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderConfigRecord) error {
-	cfgJSON := []byte("{}")
-	if len(rec.Config) > 0 {
-		if b, err := json.Marshal(rec.Config); err == nil {
-			cfgJSON = b
-		}
+	cfgJSON, err := encryptConfigJSON(rec.Config)
+	if err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -397,10 +395,7 @@ func (s *Store) GetProviderConfig(ctx context.Context, provider string) (*domain
 		}
 		return nil, err
 	}
-	rec.Config = make(map[string]string)
-	if len(cfgBytes) > 0 {
-		_ = json.Unmarshal(cfgBytes, &rec.Config)
-	}
+	rec.Config = decryptConfigJSON(cfgBytes)
 	return &rec, nil
 }
 
@@ -419,10 +414,7 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]domain.ProviderConfi
 		if err := rows.Scan(&rec.Provider, &rec.Enabled, &rec.IsDefaultChat, &rec.IsDefaultEmbed, &cfgBytes, &rec.UpdatedAt); err != nil {
 			return nil, err
 		}
-		rec.Config = make(map[string]string)
-		if len(cfgBytes) > 0 {
-			_ = json.Unmarshal(cfgBytes, &rec.Config)
-		}
+		rec.Config = decryptConfigJSON(cfgBytes)
 		out = append(out, rec)
 	}
 	return out, rows.Err()
