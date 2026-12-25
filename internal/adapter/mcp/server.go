@@ -214,7 +214,7 @@ func (s *Server) HandleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 	case "resources/list":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": resourceDefinitions()}}
 	case "resources/read":
-		return s.handleResourceRead(req)
+		return s.handleResourceRead(ctx, req)
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found"}}
 	}
@@ -229,17 +229,58 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "ingest_document",
-			"description": "Chunk (heading-aware recursive with overlap), embed (768d pgvector), and store a document.",
+			"description": "Chunk (heading-aware recursive with overlap), optionally classify into a hierarchical category_path/cross_paths, embed (768d pgvector), and store a document.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"title":         map[string]any{"type": "string"},
 					"content":       map[string]any{"type": "string"},
 					"namespace":     map[string]any{"type": "string"},
+					"category_path": map[string]any{"type": "string", "description": "Hierarchical path e.g. commerce/payments/refunds"},
+					"cross_paths":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional cross-category symlink paths"},
+					"summary":       map[string]any{"type": "string"},
+					"auto_classify": map[string]any{"type": "boolean", "description": "Auto-assign category_path, cross_paths and summary using AI"},
 					"chunk_size":    map[string]any{"type": "integer"},
 					"chunk_overlap": map[string]any{"type": "integer"},
 				},
 				"required": []string{"title", "content"},
+			},
+		},
+		{
+			"name":        "browse_knowledge_toc",
+			"description": "Entry-point Hierarchical Table of Contents (Tree TOC) browser. Start with empty path '' to see top branches, then drill down to specific category paths (O(log N) navigation for 10,000+ docs).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"namespace": map[string]any{"type": "string"},
+					"path":      map[string]any{"type": "string", "description": "Category path prefix (empty for root entry point)"},
+					"limit":     map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			"name":        "search_knowledge_index",
+			"description": "Fast keyword search across document titles, category paths, summaries, and headings without reading chunk contents.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":     map[string]any{"type": "string"},
+					"namespace": map[string]any{"type": "string"},
+					"limit":     map[string]any{"type": "integer"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			"name":        "read_document_sections",
+			"description": "Read clean, de-overlapped logical # Heading sections of a target document directly (no fragmented chunks).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"document_id": map[string]any{"type": "string"},
+					"heading":     map[string]any{"type": "string", "description": "Optional heading substring filter"},
+				},
+				"required": []string{"document_id"},
 			},
 		},
 		{
@@ -274,14 +315,16 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "rag_query",
-			"description": "Ask a question using full Hybrid RAG retrieval + chosen AI provider (gemini, openai, claude, openai_compat) with citations.",
+			"description": "Ask a question using Hybrid RAG or Hierarchical Tree-Index RAG (retrieval_strategy: 'hybrid' | 'tree_index' | 'auto') + chosen AI provider with citations.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":     map[string]any{"type": "string"},
-					"provider":  map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
-					"namespace": map[string]any{"type": "string"},
-					"top_k":     map[string]any{"type": "integer"},
+					"query":              map[string]any{"type": "string"},
+					"provider":           map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
+					"namespace":          map[string]any{"type": "string"},
+					"retrieval_strategy": map[string]any{"type": "string", "description": "hybrid | tree_index | auto"},
+					"max_context_tokens": map[string]any{"type": "integer"},
+					"top_k":              map[string]any{"type": "integer"},
 				},
 				"required": []string{"query"},
 			},
@@ -296,16 +339,28 @@ func toolDefinitions() []map[string]any {
 
 func resourceDefinitions() []map[string]any {
 	return []map[string]any{
+		{"uri": "rag://kb/entry-point", "name": "Knowledge Base Root Entry-Point TOC", "mimeType": "application/json"},
 		{"uri": "rag://guide/ai", "name": "RAG Service AI Guide", "mimeType": "text/markdown"},
 		{"uri": "rag://guide/mcp", "name": "RAG Service MCP Guide", "mimeType": "text/markdown"},
 		{"uri": "rag://schema/sql", "name": "Supabase pgvector Schema (rag)", "mimeType": "text/sql"},
 	}
 }
 
-func (s *Server) handleResourceRead(req rpcRequest) rpcResponse {
+func (s *Server) handleResourceRead(ctx context.Context, req rpcRequest) rpcResponse {
 	var params struct{ URI string `json:"uri"` }
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}}
+	}
+	if params.URI == "rag://kb/entry-point" {
+		text, isErr := s.callAPI(ctx, http.MethodGet, "/api/v1/kb/toc?namespace=default", nil)
+		if isErr {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: text}}
+		}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"contents": []map[string]any{{"uri": params.URI, "mimeType": "application/json", "text": text}}},
+		}
 	}
 	var path, mime string
 	switch params.URI {
@@ -360,6 +415,55 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		var args struct{ DocumentID string `json:"document_id"` }
 		_ = json.Unmarshal(params.Arguments, &args)
 		text, isErr = s.callAPI(ctx, http.MethodDelete, "/api/v1/documents/"+url.PathEscape(args.DocumentID), nil)
+	case "browse_knowledge_toc":
+		var args struct {
+			Namespace string `json:"namespace"`
+			Path      string `json:"path"`
+			Limit     int    `json:"limit"`
+		}
+		_ = json.Unmarshal(params.Arguments, &args)
+		q := url.Values{}
+		if args.Namespace != "" {
+			q.Set("namespace", args.Namespace)
+		}
+		if args.Path != "" {
+			q.Set("path", args.Path)
+		}
+		if args.Limit > 0 {
+			q.Set("limit", fmt.Sprintf("%d", args.Limit))
+		}
+		path := "/api/v1/kb/toc"
+		if enc := q.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		text, isErr = s.callAPI(ctx, http.MethodGet, path, nil)
+	case "search_knowledge_index":
+		var args struct {
+			Query     string `json:"query"`
+			Namespace string `json:"namespace"`
+			Limit     int    `json:"limit"`
+		}
+		_ = json.Unmarshal(params.Arguments, &args)
+		q := url.Values{}
+		q.Set("q", args.Query)
+		if args.Namespace != "" {
+			q.Set("namespace", args.Namespace)
+		}
+		if args.Limit > 0 {
+			q.Set("limit", fmt.Sprintf("%d", args.Limit))
+		}
+		text, isErr = s.callAPI(ctx, http.MethodGet, "/api/v1/kb/index-search?"+q.Encode(), nil)
+	case "read_document_sections":
+		var args struct {
+			DocumentID string `json:"document_id"`
+			Heading    string `json:"heading"`
+		}
+		_ = json.Unmarshal(params.Arguments, &args)
+		path := "/api/v1/documents/" + url.PathEscape(args.DocumentID) + "/sections"
+		if args.Heading != "" {
+			path += "?heading=" + url.QueryEscape(args.Heading)
+		}
+		text, isErr = s.callAPI(ctx, http.MethodGet, path, nil)
 	case "search_chunks":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)

@@ -31,11 +31,35 @@ func New() *Store {
 
 func (s *Store) Ping(_ context.Context) error { return nil }
 
+func cloneStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneDoc(d *domain.Document) *domain.Document {
+	cp := *d
+	cp.CrossPaths = cloneStringSlice(d.CrossPaths)
+	cp.TOCOutline = cloneStringSlice(d.TOCOutline)
+	if len(d.Metadata) > 0 {
+		cp.Metadata = make(map[string]string, len(d.Metadata))
+		for k, v := range d.Metadata {
+			cp.Metadata[k] = v
+		}
+	}
+	return &cp
+}
+
 func (s *Store) SaveDocumentWithChunks(_ context.Context, doc *domain.Document, chunks []domain.Chunk) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cp := *doc
-	s.docs[doc.ID] = &cp
+	if strings.TrimSpace(doc.CategoryPath) == "" {
+		doc.CategoryPath = "general"
+	}
+	s.docs[doc.ID] = cloneDoc(doc)
 	stored := make([]domain.Chunk, len(chunks))
 	for i, c := range chunks {
 		s.nextChunkID++
@@ -57,8 +81,7 @@ func (s *Store) GetDocument(_ context.Context, id string) (*domain.Document, err
 	if !ok {
 		return nil, domain.ErrDocumentNotFound
 	}
-	cp := *d
-	return &cp, nil
+	return cloneDoc(d), nil
 }
 
 func (s *Store) ListDocuments(_ context.Context, namespace, search string, limit, offset int) ([]*domain.Document, int64, error) {
@@ -74,8 +97,7 @@ func (s *Store) ListDocuments(_ context.Context, namespace, search string, limit
 		if q != "" && !strings.Contains(strings.ToLower(d.Title), q) && !strings.Contains(strings.ToLower(d.ID), q) {
 			continue
 		}
-		cp := *d
-		matched = append(matched, &cp)
+		matched = append(matched, cloneDoc(d))
 	}
 	sort.Slice(matched, func(i, j int) bool { return matched[i].CreatedAt.After(matched[j].CreatedAt) })
 	total := int64(len(matched))
@@ -120,10 +142,17 @@ func (s *Store) GetStats(_ context.Context) (*domain.RAGStats, error) {
 	defer s.mu.RUnlock()
 	stats := &domain.RAGStats{DocumentCount: int64(len(s.docs))}
 	nsSet := make(map[string]struct{})
+	catSet := make(map[string]struct{})
 	for _, d := range s.docs {
 		nsSet[d.Namespace] = struct{}{}
+		cat := d.CategoryPath
+		if cat == "" {
+			cat = "general"
+		}
+		catSet[cat] = struct{}{}
 	}
 	stats.Namespaces = int64(len(nsSet))
+	stats.CategoryCount = int64(len(catSet))
 	for _, list := range s.chunks {
 		stats.ChunkCount += int64(len(list))
 		for _, c := range list {
@@ -133,6 +162,140 @@ func (s *Store) GetStats(_ context.Context) (*domain.RAGStats, error) {
 		}
 	}
 	return stats, nil
+}
+
+func pathMatchesPrefix(p, prefix string) bool {
+	return p == prefix || strings.HasPrefix(p, prefix+"/")
+}
+
+func toIndexEntry(d *domain.Document, isCrossRef bool) domain.DocumentIndexEntry {
+	cat := d.CategoryPath
+	if cat == "" {
+		cat = "general"
+	}
+	return domain.DocumentIndexEntry{
+		ID:           d.ID,
+		Namespace:    d.Namespace,
+		Title:        d.Title,
+		Source:       d.Source,
+		CategoryPath: cat,
+		CrossPaths:   cloneStringSlice(d.CrossPaths),
+		Summary:      d.Summary,
+		TOCOutline:   cloneStringSlice(d.TOCOutline),
+		ChunkCount:   d.ChunkCount,
+		CharCount:    d.CharCount,
+		IsCrossRef:   isCrossRef,
+		UpdatedAt:    d.UpdatedAt,
+	}
+}
+
+func (s *Store) ListNamespaceIndex(_ context.Context, namespace, pathPrefix string) ([]domain.DocumentIndexEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	prefix := strings.Trim(strings.TrimSpace(pathPrefix), "/")
+
+	var out []domain.DocumentIndexEntry
+	for _, d := range s.docs {
+		if d.Namespace != ns {
+			continue
+		}
+		cat := d.CategoryPath
+		if cat == "" {
+			cat = "general"
+		}
+		if prefix == "" {
+			out = append(out, toIndexEntry(d, false))
+			continue
+		}
+		if pathMatchesPrefix(cat, prefix) {
+			out = append(out, toIndexEntry(d, false))
+			continue
+		}
+		matchedCross := false
+		for _, xp := range d.CrossPaths {
+			if pathMatchesPrefix(xp, prefix) {
+				matchedCross = true
+				break
+			}
+		}
+		if matchedCross {
+			out = append(out, toIndexEntry(d, true))
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CategoryPath != out[j].CategoryPath {
+			return out[i].CategoryPath < out[j].CategoryPath
+		}
+		return out[i].Title < out[j].Title
+	})
+	return out, nil
+}
+
+func (s *Store) SearchDocumentIndex(_ context.Context, namespace, query string, limit int) ([]domain.DocumentIndexEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 0 {
+		return []domain.DocumentIndexEntry{}, nil
+	}
+
+	var results []domain.DocumentIndexEntry
+	for _, d := range s.docs {
+		if d.Namespace != ns {
+			continue
+		}
+		titleLower := strings.ToLower(d.Title)
+		catLower := strings.ToLower(d.CategoryPath + " " + strings.Join(d.CrossPaths, " "))
+		tocLower := strings.ToLower(strings.Join(d.TOCOutline, " "))
+		sumLower := strings.ToLower(d.Summary)
+
+		score := 0.0
+		for _, tok := range tokens {
+			if len(tok) < 2 {
+				continue
+			}
+			if strings.Contains(titleLower, tok) {
+				score += 3.0
+			}
+			if strings.Contains(catLower, tok) {
+				score += 2.0
+			}
+			if strings.Contains(tocLower, tok) {
+				score += 2.0
+			}
+			if strings.Contains(sumLower, tok) {
+				score += 1.5
+			}
+		}
+		if score > 0 {
+			entry := toIndexEntry(d, false)
+			entry.Score = score
+			results = append(results, entry)
+		}
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		return results[i].UpdatedAt.After(results[j].UpdatedAt)
+	})
+	if len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
 }
 
 func (s *Store) HybridSearch(_ context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]domain.RetrievedChunk, error) {

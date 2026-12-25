@@ -133,6 +133,27 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 		})
 	}
 
+	outline := ExtractOutlineFromSegments(segments)
+	catPath := NormalizeCategoryPath(req.CategoryPath)
+	crossPaths := NormalizeCrossPaths(catPath, req.CrossPaths)
+	summary := strings.TrimSpace(req.Summary)
+
+	if req.AutoClassify {
+		autoCat, autoCross, autoSum := s.autoClassifyDocument(ctx, req.ChatProvider, req.Title, req.Content, outline, req.Namespace)
+		if strings.TrimSpace(req.CategoryPath) == "" {
+			catPath = autoCat
+		}
+		if len(crossPaths) == 0 {
+			crossPaths = NormalizeCrossPaths(catPath, autoCross)
+		}
+		if summary == "" {
+			summary = autoSum
+		}
+	}
+	if summary == "" {
+		summary = BuildFallbackSummary(req.Content, outline)
+	}
+
 	sum := sha256.Sum256([]byte(req.Content))
 	now := time.Now().UTC()
 	doc := &domain.Document{
@@ -147,6 +168,10 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 		ChunkSize:     req.ChunkSize,
 		ChunkOverlap:  req.ChunkOverlap,
 		EmbedProvider: embedProviderName,
+		CategoryPath:  catPath,
+		CrossPaths:    crossPaths,
+		Summary:       summary,
+		TOCOutline:    outline,
 		Metadata:      req.Metadata,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -232,14 +257,66 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		return nil, err
 	}
 
-	hits, mode, embedProvName, err := s.Search(ctx, domain.SearchRequest{
-		Query:         req.Query,
-		Namespace:     req.Namespace,
-		TopK:          req.TopK,
-		EmbedProvider: req.EmbedProvider,
-	})
-	if err != nil {
-		return nil, err
+	strategy := strings.ToLower(strings.TrimSpace(req.RetrievalStrategy))
+	var hits []domain.RetrievedChunk
+	var mode, embedProvName string
+	var treeTrace []string
+	var contextTokensEst int
+
+	switch strategy {
+	case "tree_index":
+		hits, treeTrace, contextTokensEst, err = s.retrieveViaTreeIndex(ctx, req, chatProv)
+		if err != nil {
+			return nil, err
+		}
+		mode = "tree_index"
+	case "auto":
+		if strings.EqualFold(req.EmbedProvider, "none") {
+			hits, treeTrace, contextTokensEst, err = s.retrieveViaTreeIndex(ctx, req, chatProv)
+			if err != nil {
+				return nil, err
+			}
+			mode = "tree_index"
+		} else {
+			if _, embErr := s.registry.GetEmbed(req.EmbedProvider); embErr != nil {
+				hits, treeTrace, contextTokensEst, err = s.retrieveViaTreeIndex(ctx, req, chatProv)
+				if err != nil {
+					return nil, err
+				}
+				mode = "tree_index"
+			} else {
+				hits, treeTrace, contextTokensEst, err = s.retrieveViaTreeIndex(ctx, req, chatProv)
+				if err == nil && len(hits) > 0 {
+					mode = "tree_index"
+				} else {
+					hits, mode, embedProvName, err = s.Search(ctx, domain.SearchRequest{
+						Query:         req.Query,
+						Namespace:     req.Namespace,
+						TopK:          req.TopK,
+						EmbedProvider: req.EmbedProvider,
+					})
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	default:
+		hits, mode, embedProvName, err = s.Search(ctx, domain.SearchRequest{
+			Query:         req.Query,
+			Namespace:     req.Namespace,
+			TopK:          req.TopK,
+			EmbedProvider: req.EmbedProvider,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if contextTokensEst == 0 {
+		for _, h := range hits {
+			contextTokensEst += h.TokenEstimate
+		}
 	}
 
 	var ctxBuilder strings.Builder
@@ -288,13 +365,15 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		hits = []domain.RetrievedChunk{}
 	}
 	return &domain.QueryResponse{
-		Answer:        res.Content,
-		Provider:      chatProv.Name(),
-		Model:         res.Model,
-		EmbedProvider: embedProvName,
-		RetrievalMode: mode,
-		Citations:     hits,
-		LatencyMs:     time.Since(start).Milliseconds(),
+		Answer:           res.Content,
+		Provider:         chatProv.Name(),
+		Model:            res.Model,
+		EmbedProvider:    embedProvName,
+		RetrievalMode:    mode,
+		TreeTrace:        treeTrace,
+		ContextTokensEst: contextTokensEst,
+		Citations:        hits,
+		LatencyMs:        time.Since(start).Milliseconds(),
 	}, nil
 }
 

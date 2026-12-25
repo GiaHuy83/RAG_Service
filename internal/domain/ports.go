@@ -36,6 +36,10 @@ type RAGRepository interface {
 	DeleteDocument(ctx context.Context, id string) error
 	GetStats(ctx context.Context) (*RAGStats, error)
 
+	// Hierarchical Tree TOC & Index queries (lightweight metadata, no chunk/vector payloads)
+	ListNamespaceIndex(ctx context.Context, namespace, pathPrefix string) ([]DocumentIndexEntry, error)
+	SearchDocumentIndex(ctx context.Context, namespace, query string, limit int) ([]DocumentIndexEntry, error)
+
 	// HybridSearch performs pgvector cosine similarity + PostgreSQL tsvector full-text search
 	// merged with Reciprocal Rank Fusion (RRF). If queryEmbedding is nil/empty, runs keyword FTS.
 	HybridSearch(ctx context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]RetrievedChunk, error)

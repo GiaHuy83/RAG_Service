@@ -38,7 +38,10 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 	s.mux.Handle("POST /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleIngestDocument)))
 	s.mux.Handle("GET /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleListDocuments)))
 	s.mux.Handle("GET /api/v1/documents/{id}/chunks", s.requireAPIKey(http.HandlerFunc(s.handleListChunks)))
+	s.mux.Handle("GET /api/v1/documents/{id}/sections", s.requireAPIKey(http.HandlerFunc(s.handleListSections)))
 	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
+	s.mux.Handle("GET /api/v1/kb/toc", s.requireAPIKey(http.HandlerFunc(s.handleKBTOC)))
+	s.mux.Handle("GET /api/v1/kb/index-search", s.requireAPIKey(http.HandlerFunc(s.handleKBIndexSearch)))
 	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKey(http.HandlerFunc(s.handleSearch)))
 	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKey(http.HandlerFunc(s.handleQuery)))
 
@@ -145,6 +148,42 @@ func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
 		chunks = []domain.Chunk{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": chunks})
+}
+
+func (s *Server) handleListSections(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	heading := r.URL.Query().Get("heading")
+	resp, err := s.svc.ReadDocumentSections(r.Context(), id, heading)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleKBTOC(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	node, err := s.svc.GetKnowledgeTOC(r.Context(), q.Get("namespace"), q.Get("path"), limit)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, node)
+}
+
+func (s *Server) handleKBIndexSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items, err := s.svc.SearchKnowledgeIndex(r.Context(), q.Get("namespace"), q.Get("q"), limit)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.DocumentIndexEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {

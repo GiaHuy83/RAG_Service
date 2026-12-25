@@ -2,8 +2,11 @@ package httpserver_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"rag-service/internal/adapter/ai"
@@ -11,6 +14,7 @@ import (
 	httpserver "rag-service/internal/adapter/http"
 	"rag-service/internal/adapter/mcp"
 	"rag-service/internal/adapter/storage/memory"
+	"rag-service/internal/domain"
 	"rag-service/internal/service"
 )
 
@@ -59,5 +63,70 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	apiSrv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /mcp = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Ingest categorized doc & test /api/v1/kb/toc, /api/v1/kb/index-search, /sections & MCP tools
+	doc, err := svc.IngestDocument(context.Background(), domain.IngestDocumentRequest{
+		Title:        "Hướng dẫn API Gateway",
+		Namespace:    "default",
+		CategoryPath: "platform/gateway",
+		CrossPaths:   []string{"architecture"},
+		Summary:      "Tổng quan định tuyến Single Gateway.",
+		Content:      "# Định tuyến\nMọi request đi qua Caddy.\n\n# Bảo mật\nXác thực bằng X-API-Key.",
+	})
+	if err != nil {
+		t.Fatalf("IngestDocument failed: %v", err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/kb/toc?namespace=default&path=platform", nil)
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "platform/gateway") {
+		t.Fatalf("GET /api/v1/kb/toc = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/kb/index-search?namespace=default&q=Gateway", nil)
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), doc.ID) {
+		t.Fatalf("GET /api/v1/kb/index-search = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+doc.ID+"/sections?heading=Bảo%20mật", nil)
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "X-API-Key") {
+		t.Fatalf("GET /sections = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	tocCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "browse_knowledge_toc", "arguments": map[string]any{"namespace": "default", "path": "architecture"}},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(tocCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), doc.ID) {
+		t.Fatalf("MCP browse_knowledge_toc = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	secCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "read_document_sections", "arguments": map[string]any{"document_id": doc.ID}},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(secCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Caddy") {
+		t.Fatalf("MCP read_document_sections = %d: %s", rec.Code, rec.Body.String())
 	}
 }

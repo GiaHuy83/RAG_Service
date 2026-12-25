@@ -51,11 +51,20 @@ func (s *Store) Migrate(ctx context.Context) error {
 			chunk_size      INTEGER NOT NULL DEFAULT 800,
 			chunk_overlap   INTEGER NOT NULL DEFAULT 150,
 			embed_provider  TEXT NOT NULL DEFAULT '',
+			category_path   TEXT NOT NULL DEFAULT 'general',
+			cross_paths     JSONB NOT NULL DEFAULT '[]'::jsonb,
+			summary         TEXT NOT NULL DEFAULT '',
+			toc_outline     JSONB NOT NULL DEFAULT '[]'::jsonb,
 			metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
 			created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`, s.tbl("documents")),
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS category_path TEXT NOT NULL DEFAULT 'general'`, s.tbl("documents")),
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS cross_paths JSONB NOT NULL DEFAULT '[]'::jsonb`, s.tbl("documents")),
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT ''`, s.tbl("documents")),
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS toc_outline JSONB NOT NULL DEFAULT '[]'::jsonb`, s.tbl("documents")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_documents_ns ON %s (namespace, created_at DESC)`, s.schema, s.tbl("documents")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_documents_cat ON %s (namespace, category_path)`, s.schema, s.tbl("documents")),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 			document_id     TEXT NOT NULL REFERENCES %s (id) ON DELETE CASCADE,
@@ -106,15 +115,33 @@ func (s *Store) SaveDocumentWithChunks(ctx context.Context, doc *domain.Document
 			metaJSON = b
 		}
 	}
+	crossJSON := []byte("[]")
+	if len(doc.CrossPaths) > 0 {
+		if b, err := json.Marshal(doc.CrossPaths); err == nil {
+			crossJSON = b
+		}
+	}
+	tocJSON := []byte("[]")
+	if len(doc.TOCOutline) > 0 {
+		if b, err := json.Marshal(doc.TOCOutline); err == nil {
+			tocJSON = b
+		}
+	}
+	catPath := strings.TrimSpace(doc.CategoryPath)
+	if catPath == "" {
+		catPath = "general"
+	}
 
 	qDoc := fmt.Sprintf(`INSERT INTO %s (
 		id, namespace, title, source, content_type, content_hash,
-		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider, metadata
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, s.tbl("documents"))
+		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider,
+		category_path, cross_paths, summary, toc_outline, metadata
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, s.tbl("documents"))
 
 	if _, err := tx.ExecContext(ctx, qDoc,
 		doc.ID, doc.Namespace, doc.Title, doc.Source, doc.ContentType, doc.ContentHash,
-		doc.ChunkCount, doc.CharCount, doc.ChunkSize, doc.ChunkOverlap, doc.EmbedProvider, metaJSON,
+		doc.ChunkCount, doc.CharCount, doc.ChunkSize, doc.ChunkOverlap, doc.EmbedProvider,
+		catPath, crossJSON, doc.Summary, tocJSON, metaJSON,
 	); err != nil {
 		return err
 	}
@@ -146,19 +173,27 @@ func (s *Store) SaveDocumentWithChunks(ctx context.Context, doc *domain.Document
 
 func (s *Store) GetDocument(ctx context.Context, id string) (*domain.Document, error) {
 	q := fmt.Sprintf(`SELECT id, namespace, title, source, content_type, content_hash,
-		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider, metadata, created_at, updated_at
+		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider,
+		category_path, cross_paths, summary, toc_outline, metadata, created_at, updated_at
 		FROM %s WHERE id = $1`, s.tbl("documents"))
 	var d domain.Document
-	var metaBytes []byte
+	var crossBytes, tocBytes, metaBytes []byte
 	err := s.db.QueryRowContext(ctx, q, id).Scan(
 		&d.ID, &d.Namespace, &d.Title, &d.Source, &d.ContentType, &d.ContentHash,
-		&d.ChunkCount, &d.CharCount, &d.ChunkSize, &d.ChunkOverlap, &d.EmbedProvider, &metaBytes, &d.CreatedAt, &d.UpdatedAt,
+		&d.ChunkCount, &d.CharCount, &d.ChunkSize, &d.ChunkOverlap, &d.EmbedProvider,
+		&d.CategoryPath, &crossBytes, &d.Summary, &tocBytes, &metaBytes, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, domain.ErrDocumentNotFound
 		}
 		return nil, err
+	}
+	if len(crossBytes) > 0 {
+		_ = json.Unmarshal(crossBytes, &d.CrossPaths)
+	}
+	if len(tocBytes) > 0 {
+		_ = json.Unmarshal(tocBytes, &d.TOCOutline)
 	}
 	if len(metaBytes) > 0 {
 		_ = json.Unmarshal(metaBytes, &d.Metadata)
@@ -200,7 +235,8 @@ func (s *Store) ListDocuments(ctx context.Context, namespace, search string, lim
 	}
 
 	q := fmt.Sprintf(`SELECT id, namespace, title, source, content_type, content_hash,
-		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider, metadata, created_at, updated_at
+		chunk_count, char_count, chunk_size, chunk_overlap, embed_provider,
+		category_path, cross_paths, summary, toc_outline, metadata, created_at, updated_at
 		FROM %s%s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, s.tbl("documents"), where, idx, idx+1)
 	rows, err := s.db.QueryContext(ctx, q, append(append([]any{}, args...), limit, offset)...)
 	if err != nil {
@@ -211,12 +247,19 @@ func (s *Store) ListDocuments(ctx context.Context, namespace, search string, lim
 	var out []*domain.Document
 	for rows.Next() {
 		var d domain.Document
-		var metaBytes []byte
+		var crossBytes, tocBytes, metaBytes []byte
 		if err := rows.Scan(
 			&d.ID, &d.Namespace, &d.Title, &d.Source, &d.ContentType, &d.ContentHash,
-			&d.ChunkCount, &d.CharCount, &d.ChunkSize, &d.ChunkOverlap, &d.EmbedProvider, &metaBytes, &d.CreatedAt, &d.UpdatedAt,
+			&d.ChunkCount, &d.CharCount, &d.ChunkSize, &d.ChunkOverlap, &d.EmbedProvider,
+			&d.CategoryPath, &crossBytes, &d.Summary, &tocBytes, &metaBytes, &d.CreatedAt, &d.UpdatedAt,
 		); err != nil {
 			return nil, 0, err
+		}
+		if len(crossBytes) > 0 {
+			_ = json.Unmarshal(crossBytes, &d.CrossPaths)
+		}
+		if len(tocBytes) > 0 {
+			_ = json.Unmarshal(tocBytes, &d.TOCOutline)
 		}
 		if len(metaBytes) > 0 {
 			_ = json.Unmarshal(metaBytes, &d.Metadata)
@@ -260,9 +303,166 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 
 func (s *Store) GetStats(ctx context.Context) (*domain.RAGStats, error) {
 	stats := &domain.RAGStats{}
-	_ = s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COUNT(DISTINCT namespace) FROM %s`, s.tbl("documents"))).Scan(&stats.DocumentCount, &stats.Namespaces)
+	_ = s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COUNT(DISTINCT namespace), COUNT(DISTINCT category_path) FROM %s`, s.tbl("documents"))).Scan(&stats.DocumentCount, &stats.Namespaces, &stats.CategoryCount)
 	_ = s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*), COUNT(embedding) FROM %s`, s.tbl("chunks"))).Scan(&stats.ChunkCount, &stats.EmbeddedChunks)
 	return stats, nil
+}
+
+func (s *Store) ListNamespaceIndex(ctx context.Context, namespace, pathPrefix string) ([]domain.DocumentIndexEntry, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	prefix := strings.Trim(strings.TrimSpace(pathPrefix), "/")
+
+	var q string
+	var args []any
+	if prefix == "" {
+		q = fmt.Sprintf(`SELECT id, namespace, title, source, category_path, cross_paths, summary, toc_outline, chunk_count, char_count, updated_at
+			FROM %s WHERE namespace = $1 ORDER BY category_path ASC, title ASC`, s.tbl("documents"))
+		args = []any{ns}
+	} else {
+		likePrefix := prefix + "/%"
+		q = fmt.Sprintf(`SELECT id, namespace, title, source, category_path, cross_paths, summary, toc_outline, chunk_count, char_count, updated_at
+			FROM %s
+			WHERE namespace = $1 AND (
+				category_path = $2 OR category_path LIKE $3 OR (
+					jsonb_typeof(cross_paths) = 'array' AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(cross_paths) xp
+						WHERE xp = $2 OR xp LIKE $3
+					)
+				)
+			)
+			ORDER BY category_path ASC, title ASC`, s.tbl("documents"))
+		args = []any{ns, prefix, likePrefix}
+	}
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.DocumentIndexEntry
+	for rows.Next() {
+		var e domain.DocumentIndexEntry
+		var crossBytes, tocBytes []byte
+		if err := rows.Scan(
+			&e.ID, &e.Namespace, &e.Title, &e.Source, &e.CategoryPath,
+			&crossBytes, &e.Summary, &tocBytes, &e.ChunkCount, &e.CharCount, &e.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(crossBytes) > 0 {
+			_ = json.Unmarshal(crossBytes, &e.CrossPaths)
+		}
+		if len(tocBytes) > 0 {
+			_ = json.Unmarshal(tocBytes, &e.TOCOutline)
+		}
+		if prefix != "" && e.CategoryPath != prefix && !strings.HasPrefix(e.CategoryPath, prefix+"/") {
+			e.IsCrossRef = true
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SearchDocumentIndex(ctx context.Context, namespace, query string, limit int) ([]domain.DocumentIndexEntry, error) {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	rawTokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	var tokens []string
+	for _, t := range rawTokens {
+		if len(t) >= 2 {
+			tokens = append(tokens, t)
+		}
+		if len(tokens) >= 6 {
+			break
+		}
+	}
+	if len(tokens) == 0 {
+		return []domain.DocumentIndexEntry{}, nil
+	}
+
+	var orConds []string
+	args := []any{ns}
+	idx := 2
+	for _, tok := range tokens {
+		like := "%" + tok + "%"
+		orConds = append(orConds, fmt.Sprintf("(title ILIKE $%d OR category_path ILIKE $%d OR summary ILIKE $%d OR toc_outline::text ILIKE $%d)", idx, idx, idx, idx))
+		args = append(args, like)
+		idx++
+	}
+
+	q := fmt.Sprintf(`SELECT id, namespace, title, source, category_path, cross_paths, summary, toc_outline, chunk_count, char_count, updated_at
+		FROM %s WHERE namespace = $1 AND (%s)
+		ORDER BY updated_at DESC LIMIT $%d`, s.tbl("documents"), strings.Join(orConds, " OR "), idx)
+	args = append(args, limit*3)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.DocumentIndexEntry
+	for rows.Next() {
+		var e domain.DocumentIndexEntry
+		var crossBytes, tocBytes []byte
+		if err := rows.Scan(
+			&e.ID, &e.Namespace, &e.Title, &e.Source, &e.CategoryPath,
+			&crossBytes, &e.Summary, &tocBytes, &e.ChunkCount, &e.CharCount, &e.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(crossBytes) > 0 {
+			_ = json.Unmarshal(crossBytes, &e.CrossPaths)
+		}
+		if len(tocBytes) > 0 {
+			_ = json.Unmarshal(tocBytes, &e.TOCOutline)
+		}
+		titleLower := strings.ToLower(e.Title)
+		catLower := strings.ToLower(e.CategoryPath + " " + strings.Join(e.CrossPaths, " "))
+		tocLower := strings.ToLower(strings.Join(e.TOCOutline, " "))
+		sumLower := strings.ToLower(e.Summary)
+		score := 0.0
+		for _, tok := range tokens {
+			if strings.Contains(titleLower, tok) {
+				score += 3.0
+			}
+			if strings.Contains(catLower, tok) {
+				score += 2.0
+			}
+			if strings.Contains(tocLower, tok) {
+				score += 2.0
+			}
+			if strings.Contains(sumLower, tok) {
+				score += 1.5
+			}
+		}
+		e.Score = score
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Sort by computed relevance score descending
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Score > out[i].Score {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // HybridSearch executes pgvector cosine similarity + PostgreSQL tsvector full-text search

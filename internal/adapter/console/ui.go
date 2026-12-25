@@ -98,6 +98,7 @@ const consoleHTML = `<!DOCTYPE html>
       </div>
       <div class="nav-tabs">
         <button class="nav-tab active" data-tab="chat" onclick="switchTab('chat')">RAG Playground</button>
+        <button class="nav-tab" data-tab="toc" onclick="switchTab('toc')">Mục lục Tri thức (Tree TOC)</button>
         <button class="nav-tab" data-tab="docs" onclick="switchTab('docs')">Tài liệu &amp; Chunks</button>
         <button class="nav-tab" data-tab="providers" onclick="switchTab('providers')">Cổng nhập Key AI</button>
         <button class="nav-tab" data-tab="mcp" onclick="switchTab('mcp')">MCP &amp; Tích hợp</button>
@@ -125,7 +126,12 @@ const consoleHTML = `<!DOCTYPE html>
                 <option value="claude">Anthropic Claude</option>
                 <option value="openai_compat">OpenAI-Compatible</option>
               </select>
-              <input id="q-namespace" value="default" placeholder="Namespace" style="max-width:160px" />
+              <select id="q-strategy" style="max-width:210px" title="Chiến lược truy xuất">
+                <option value="tree_index">Tree Index (Entry-Point TOC)</option>
+                <option value="hybrid">Hybrid (pgvector + FTS)</option>
+                <option value="auto">Auto (Thông minh)</option>
+              </select>
+              <input id="q-namespace" value="default" placeholder="Namespace" style="max-width:140px" />
               <input id="q-topk" type="number" value="5" min="1" max="20" style="max-width:90px" title="Top-K chunks" />
             </div>
             <button class="btn-secondary btn-sm" onclick="clearChat()">Xóa hội thoại</button>
@@ -139,6 +145,31 @@ const consoleHTML = `<!DOCTYPE html>
             <input id="q-input" placeholder="Hỏi bất cứ điều gì về tài liệu đã nạp..." onkeydown="if(event.key==='Enter') runQuery()" />
             <button class="btn-primary" onclick="runQuery()" id="btn-ask">Hỏi RAG</button>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB 1B: Hierarchical Tree TOC Browser -->
+      <section id="tab-toc" class="hidden">
+        <div class="panel">
+          <div class="toolbar">
+            <div>
+              <h3>Mục lục Tri thức Phân tầng (Entry-Point B-Tree TOC)</h3>
+              <div id="toc-breadcrumb" style="font-size:12px;color:var(--muted);margin-top:4px;">/</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input id="toc-ns" value="default" placeholder="Namespace" style="max-width:130px" />
+              <input id="toc-search" placeholder="Tìm nhanh trong Index (tiêu đề, mục lục)..." style="max-width:260px" onkeydown="if(event.key==='Enter') searchTOCIndex()" />
+              <button class="btn-secondary btn-sm" onclick="searchTOCIndex()">Tìm Index</button>
+              <button class="btn-primary btn-sm" onclick="loadTOC('')">Về Root /</button>
+            </div>
+          </div>
+
+          <div id="toc-branches" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;"></div>
+          <div id="toc-docs" style="margin-bottom:16px;"></div>
+          <details>
+            <summary style="cursor:pointer;color:var(--accent);font-size:12px;margin-bottom:8px;">Xem Entry-Point TOC Markdown (dữ liệu AI Agent đọc)</summary>
+            <pre id="toc-markdown"></pre>
+          </details>
         </div>
       </section>
 
@@ -202,6 +233,15 @@ const consoleHTML = `<!DOCTYPE html>
         <div class="form-group"><label>Tiêu đề tài liệu</label><input id="in-title" placeholder="Chính sách đổi trả 2026" /></div>
         <div class="form-group"><label>Namespace</label><input id="in-ns" value="default" /></div>
       </div>
+      <div class="row-2">
+        <div class="form-group"><label>Category Path (vd: commerce/payments/refunds)</label><input id="in-cat" placeholder="general" /></div>
+        <div class="form-group"><label>Cross Paths (phân cách dấu phẩy, tuỳ chọn)</label><input id="in-cross" placeholder="commerce/orders, policies/finance" /></div>
+      </div>
+      <div class="form-group">
+        <label>Tóm tắt 1 dòng (Summary — để trống nếu muốn AI/hệ thống tự tạo)</label>
+        <input id="in-summary" placeholder="Quy định hoàn tiền đơn hàng qua PayOS trong 30 ngày..." />
+      </div>
+      <label class="toggle-row" style="margin-bottom:12px;"><input id="in-autoclassify" type="checkbox" checked /> <span>Tự động phân loại Category Path &amp; Summary bằng AI khi nạp</span></label>
       <div class="row-2">
         <div class="form-group"><label>Chunk Size (ký tự)</label><input id="in-size" type="number" value="800" /></div>
         <div class="form-group"><label>Chunk Overlap (ký tự)</label><input id="in-overlap" type="number" value="150" /></div>
@@ -310,10 +350,11 @@ const consoleHTML = `<!DOCTYPE html>
     function logout() { sessionStorage.removeItem("rag_api_key"); location.reload(); }
 
     function switchTab(name) {
-      ["chat", "docs", "providers", "mcp"].forEach(t => {
+      ["chat", "toc", "docs", "providers", "mcp"].forEach(t => {
         document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
       });
       document.querySelectorAll(".nav-tab").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === name));
+      if (name === "toc") loadTOC("");
       if (name === "docs") loadDocs();
       if (name === "providers") loadProviders();
       if (name === "mcp") renderMCPSnippets();
@@ -348,14 +389,17 @@ const consoleHTML = `<!DOCTYPE html>
           body: JSON.stringify({
             query: q,
             provider: document.getElementById("q-provider").value,
+            retrieval_strategy: document.getElementById("q-strategy").value,
             namespace: document.getElementById("q-namespace").value.trim() || "default",
             top_k: parseInt(document.getElementById("q-topk").value, 10) || 5
           })
         });
         let citesHTML = "";
+        const traceInfo = (res.tree_trace && res.tree_trace.length) ? (' | trace: ' + res.tree_trace.join(' → ')) : '';
+        const tokInfo = res.context_tokens_est ? (' | ~' + res.context_tokens_est + ' ctx tokens') : '';
         if (res.citations && res.citations.length) {
-          citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + res.citations.length + ' chunks trích dẫn (' + res.retrieval_mode + ' • ' + res.latency_ms + 'ms)</summary>' +
-            res.citations.map((c, i) => '<div class="citation-card"><strong>[' + (i+1) + '] ' + escapeHTML(c.document_title || c.document_id) + (c.heading ? ' › ' + escapeHTML(c.heading) : '') + '</strong> <span style="color:var(--muted)">(cosine: ' + Number(c.vector_score||0).toFixed(3) + ' | rrf: ' + Number(c.score||0).toFixed(4) + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(c.content) + '</div></div>').join("") +
+          citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + res.citations.length + ' nguồn trích dẫn (' + res.retrieval_mode + tokInfo + traceInfo + ' • ' + res.latency_ms + 'ms)</summary>' +
+            res.citations.map((c, i) => '<div class="citation-card"><strong>[' + (i+1) + '] ' + escapeHTML(c.document_title || c.document_id) + (c.heading ? ' › ' + escapeHTML(c.heading) : '') + '</strong> <span style="color:var(--muted)">(cosine: ' + Number(c.vector_score||0).toFixed(3) + ' | score: ' + Number(c.score||0).toFixed(4) + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(c.content) + '</div></div>').join("") +
             '</details>';
         }
         box.innerHTML += '<div class="msg msg-ai"><strong>' + escapeHTML(res.provider + ' / ' + res.model) + ':</strong>\n' + escapeHTML(res.answer) + citesHTML + '</div>';
@@ -382,6 +426,7 @@ const consoleHTML = `<!DOCTYPE html>
           <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
           <td>${d.embed_provider || "FTS only"}</td>
           <td style="display:flex;gap:6px">
+            <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
             <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
             <button class="btn-danger btn-sm" onclick="deleteDoc('${d.id}')">Xóa</button>
           </td>
@@ -431,6 +476,10 @@ const consoleHTML = `<!DOCTYPE html>
           body: JSON.stringify({
             title: document.getElementById("in-title").value.trim(),
             namespace: document.getElementById("in-ns").value.trim() || "default",
+            category_path: document.getElementById("in-cat").value.trim(),
+            cross_paths: document.getElementById("in-cross").value.split(",").map(s => s.trim()).filter(Boolean),
+            summary: document.getElementById("in-summary").value.trim(),
+            auto_classify: document.getElementById("in-autoclassify").checked,
             chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
             chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150,
             content: document.getElementById("in-content").value
@@ -493,6 +542,71 @@ const consoleHTML = `<!DOCTYPE html>
         "curl -X POST " + base + "/api/v1/rag/query \\\n" +
         "  -H 'Content-Type: application/json' -H 'X-API-Key: <YOUR_API_KEY>' \\\n" +
         "  -d '{\"query\":\"Chính sách đổi trả như thế nào?\",\"provider\":\"gemini\",\"namespace\":\"default\",\"top_k\":5}'";
+    }
+
+    async function loadTOC(path) {
+      try {
+        const ns = document.getElementById("toc-ns").value.trim() || "default";
+        const data = await apiFetch("/api/v1/kb/toc?namespace=" + encodeURIComponent(ns) + "&path=" + encodeURIComponent(path || ""));
+        const crumbs = ['<a href="#" style="color:var(--accent)" onclick="loadTOC(\'\');return false;">/ (Root)</a>'];
+        let acc = "";
+        (data.breadcrumbs || []).forEach(seg => {
+          acc = acc ? (acc + "/" + seg) : seg;
+          const p = acc;
+          crumbs.push('<a href="#" style="color:var(--accent)" onclick="loadTOC(\'' + escapeHTML(p) + '\');return false;">' + escapeHTML(seg) + '</a>');
+        });
+        document.getElementById("toc-breadcrumb").innerHTML = crumbs.join(" / ") + ' <span style="margin-left:8px">(' + (data.total_docs_in_subtree || 0) + ' tài liệu)</span>';
+
+        const bEl = document.getElementById("toc-branches");
+        bEl.innerHTML = (data.branches || []).map(b =>
+          '<button class="btn-secondary" onclick="loadTOC(\'' + escapeHTML(b.path) + '\')">📁 ' + escapeHTML(b.name) + ' <span class="badge" style="margin-left:6px">' + b.doc_count + '</span></button>'
+        ).join("") || '<span style="color:var(--muted);font-size:12px;">Không có nhánh con ở cấp này.</span>';
+
+        renderTOCDocs(data.documents || []);
+        document.getElementById("toc-markdown").textContent = data.toc_markdown || "";
+      } catch (e) { toast("Lỗi tải TOC: " + e.message); }
+    }
+
+    async function searchTOCIndex() {
+      const q = document.getElementById("toc-search").value.trim();
+      if (!q) { loadTOC(""); return; }
+      try {
+        const ns = document.getElementById("toc-ns").value.trim() || "default";
+        const data = await apiFetch("/api/v1/kb/index-search?namespace=" + encodeURIComponent(ns) + "&q=" + encodeURIComponent(q));
+        document.getElementById("toc-breadcrumb").textContent = "Kết quả tìm kiếm Index cho: " + q;
+        document.getElementById("toc-branches").innerHTML = "";
+        renderTOCDocs(data.items || []);
+      } catch (e) { toast("Lỗi tìm Index: " + e.message); }
+    }
+
+    function renderTOCDocs(docs) {
+      const el = document.getElementById("toc-docs");
+      if (!docs.length) {
+        el.innerHTML = '<div style="color:var(--muted);font-size:13px;">Chưa có tài liệu trực tiếp tại nhánh này.</div>';
+        return;
+      }
+      el.innerHTML = docs.map(d =>
+        '<div class="citation-card" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">' +
+          '<div>' +
+            '<strong>' + escapeHTML(d.title) + '</strong> ' +
+            (d.is_cross_ref ? '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">[xref: ' + escapeHTML(d.category_path) + ']</span> ' : '<span class="mono" style="color:var(--muted)">[' + escapeHTML(d.category_path) + ']</span> ') +
+            '<div style="color:#cbd5e1;margin-top:4px;">' + escapeHTML(d.summary || "") + '</div>' +
+            ((d.toc_outline && d.toc_outline.length) ? '<div style="color:var(--muted);font-size:11px;margin-top:4px;">Mục lục: ' + d.toc_outline.map(escapeHTML).join(" › ") + '</div>' : '') +
+          '</div>' +
+          '<button class="btn-secondary btn-sm" style="white-space:nowrap" onclick="inspectSections(\'' + escapeHTML(d.id) + '\')">Đọc Sections</button>' +
+        '</div>'
+      ).join("");
+    }
+
+    async function inspectSections(id) {
+      try {
+        const data = await apiFetch("/api/v1/documents/" + encodeURIComponent(id) + "/sections");
+        document.getElementById("chunks-title").textContent = "Sections: " + data.title + " (~" + data.total_tokens + " tokens)";
+        document.getElementById("chunks-list").innerHTML = (data.sections || []).map(s =>
+          '<div class="citation-card"><strong># ' + escapeHTML(s.heading) + '</strong> <span style="color:var(--muted)">(~' + s.token_estimate + ' tokens)</span><pre style="margin-top:6px">' + escapeHTML(s.content) + '</pre></div>'
+        ).join("");
+        document.getElementById("chunks-modal").classList.remove("hidden");
+      } catch (e) { toast("Lỗi đọc sections: " + e.message); }
     }
 
     function escapeHTML(s) {

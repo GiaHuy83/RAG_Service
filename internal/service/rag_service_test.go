@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,5 +100,148 @@ func TestRAGService_IngestHybridSearchAndGroundedQuery(t *testing.T) {
 	}
 	if !strings.Contains(resp.Answer, "30 ngày") {
 		t.Fatalf("unexpected answer: %s", resp.Answer)
+	}
+}
+
+func TestRAGService_TreeIndexHierarchyCrossRefAndScale(t *testing.T) {
+	// Mock Claude-like chat-only server (NO embedding endpoint!) to verify vectorless Tree-Index RAG
+	var targetDocID string
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			var body struct {
+				SystemInstruction struct {
+					Parts []struct{ Text string `json:"text"` } `json:"parts"`
+				} `json:"systemInstruction"`
+				Contents []struct {
+					Parts []struct{ Text string `json:"text"` } `json:"parts"`
+				} `json:"contents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sys := ""
+			if len(body.SystemInstruction.Parts) > 0 {
+				sys = body.SystemInstruction.Parts[0].Text
+			}
+			userText := ""
+			if len(body.Contents) > 0 && len(body.Contents[0].Parts) > 0 {
+				userText = body.Contents[0].Parts[0].Text
+			}
+
+			// Step 1: Tree navigator hop
+			if strings.Contains(sys, "hierarchical knowledge tree navigator") {
+				var reply string
+				if strings.Contains(userText, "— / (") {
+					reply = `{"drill_path":"commerce","selected_docs":[]}`
+				} else if strings.Contains(userText, "— /commerce (") {
+					reply = `{"drill_path":"commerce/payments","selected_docs":[]}`
+				} else {
+					reply = fmt.Sprintf(`{"drill_path":"","selected_docs":[{"id":"%s","headings":["Quy trình hoàn tiền"]}]}`, targetDocID)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]string{{"text": reply}}}}},
+				})
+				return
+			}
+
+			// Step 2: Final grounded answer
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]string{{"text": "Hoàn tiền PayOS được xử lý trong 24 giờ [1]."}}}},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer chatSrv.Close()
+
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	// Register chat-only provider (EmbedModel empty -> no vector embeddings)
+	reg.Register(gemini.New(gemini.Config{
+		BaseURL:   chatSrv.URL,
+		APIKey:    "test-chat-key",
+		ChatModel: "gemini-2.5-flash",
+	}, chatSrv.Client()), true, false)
+
+	svc := service.NewRAGService(repo, reg, 120, 30, 3, nil)
+	ctx := context.Background()
+
+	// Ingest 45+ documents across multi-level branches to trigger multi-hop B-Tree walk (>35 docs)
+	for i := 1; i <= 44; i++ {
+		cat := "commerce/shipping"
+		if i%2 == 0 {
+			cat = "general/guides"
+		}
+		_, err := svc.IngestDocument(ctx, domain.IngestDocumentRequest{
+			Title:        fmt.Sprintf("Tài liệu vận hành #%d", i),
+			Namespace:    "shop",
+			CategoryPath: cat,
+			Summary:      fmt.Sprintf("Hướng dẫn quy trình nội bộ số %d.", i),
+			Content:      fmt.Sprintf("# Tổng quan\nNội dung tài liệu số %d.", i),
+		})
+		if err != nil {
+			t.Fatalf("ingest filler %d failed: %v", i, err)
+		}
+	}
+
+	// Target document lives in policies/refunds with cross_path symlink in commerce/payments
+	targetDoc, err := svc.IngestDocument(ctx, domain.IngestDocumentRequest{
+		Title:        "Chính sách hoàn tiền PayOS",
+		Namespace:    "shop",
+		CategoryPath: "policies/refunds",
+		CrossPaths:   []string{"commerce/payments"},
+		Summary:      "Quy trình hoàn tiền tự động qua cổng PayOS trong 24h.",
+		Content:      "# Điều kiện hoàn tiền\nĐơn hàng lỗi kỹ thuật được hoàn 100%.\n\n# Quy trình hoàn tiền\nHoàn tiền PayOS được xử lý trong 24 giờ sau khi xác nhận giao dịch.\n\n# Liên hệ\nGửi ticket về bộ phận CSKH.",
+	})
+	if err != nil {
+		t.Fatalf("ingest target failed: %v", err)
+	}
+	targetDocID = targetDoc.ID
+
+	// 1. Verify Root Entry-Point TOC
+	rootTOC, err := svc.GetKnowledgeTOC(ctx, "shop", "", 50)
+	if err != nil {
+		t.Fatalf("GetKnowledgeTOC root failed: %v", err)
+	}
+	if rootTOC.TotalDocsInSubtree != 45 || len(rootTOC.Branches) < 3 || rootTOC.TOCMarkdown == "" {
+		t.Fatalf("unexpected root TOC: total=%d branches=%d", rootTOC.TotalDocsInSubtree, len(rootTOC.Branches))
+	}
+
+	// 2. Verify cross-reference visibility inside commerce/payments
+	payTOC, err := svc.GetKnowledgeTOC(ctx, "shop", "commerce/payments", 50)
+	if err != nil {
+		t.Fatalf("GetKnowledgeTOC commerce/payments failed: %v", err)
+	}
+	if len(payTOC.Documents) != 1 || payTOC.Documents[0].ID != targetDocID || !payTOC.Documents[0].IsCrossRef {
+		t.Fatalf("expected cross-referenced target doc at commerce/payments, got %+v", payTOC.Documents)
+	}
+
+	// 3. Verify ReadDocumentSections de-overlaps and filters headings cleanly
+	secResp, err := svc.ReadDocumentSections(ctx, targetDocID, "Quy trình hoàn tiền")
+	if err != nil {
+		t.Fatalf("ReadDocumentSections failed: %v", err)
+	}
+	if len(secResp.Sections) != 1 || !strings.Contains(secResp.Sections[0].Content, "24 giờ") {
+		t.Fatalf("unexpected filtered sections: %+v", secResp.Sections)
+	}
+
+	// 4. Verify vectorless Tree-Index RAG Query with trace & token budget
+	qResp, err := svc.Query(ctx, domain.QueryRequest{
+		Query:             "Hoàn tiền PayOS mất bao lâu?",
+		Namespace:         "shop",
+		RetrievalStrategy: "tree_index",
+		TopK:              2,
+	})
+	if err != nil {
+		t.Fatalf("Tree-Index Query failed: %v", err)
+	}
+	if qResp.RetrievalMode != "tree_index" {
+		t.Fatalf("expected tree_index mode, got %s", qResp.RetrievalMode)
+	}
+	if len(qResp.TreeTrace) < 3 || qResp.ContextTokensEst <= 0 {
+		t.Fatalf("expected multi-hop tree_trace and positive context_tokens_est, got trace=%v tokens=%d", qResp.TreeTrace, qResp.ContextTokensEst)
+	}
+	if !strings.Contains(qResp.Answer, "24 giờ") {
+		t.Fatalf("unexpected answer: %s", qResp.Answer)
 	}
 }

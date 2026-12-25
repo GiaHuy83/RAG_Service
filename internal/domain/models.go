@@ -18,6 +18,10 @@ type Document struct {
 	ChunkSize     int               `json:"chunk_size"`
 	ChunkOverlap  int               `json:"chunk_overlap"`
 	EmbedProvider string            `json:"embed_provider,omitempty"`
+	CategoryPath  string            `json:"category_path"`
+	CrossPaths    []string          `json:"cross_paths,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	TOCOutline    []string          `json:"toc_outline,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	UpdatedAt     time.Time         `json:"updated_at"`
@@ -56,7 +60,69 @@ type IngestDocumentRequest struct {
 	ChunkSize     int               `json:"chunk_size,omitempty"`
 	ChunkOverlap  int               `json:"chunk_overlap,omitempty"`
 	EmbedProvider string            `json:"embed_provider,omitempty"`
+	CategoryPath  string            `json:"category_path,omitempty"`
+	CrossPaths    []string          `json:"cross_paths,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	AutoClassify  bool              `json:"auto_classify,omitempty"`
+	ChatProvider  string            `json:"chat_provider,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
+}
+
+// DocumentIndexEntry is a lightweight metadata node used by the Hierarchical Tree TOC.
+type DocumentIndexEntry struct {
+	ID           string    `json:"id"`
+	Namespace    string    `json:"namespace"`
+	Title        string    `json:"title"`
+	Source       string    `json:"source"`
+	CategoryPath string    `json:"category_path"`
+	CrossPaths   []string  `json:"cross_paths,omitempty"`
+	Summary      string    `json:"summary,omitempty"`
+	TOCOutline   []string  `json:"toc_outline,omitempty"`
+	ChunkCount   int       `json:"chunk_count"`
+	CharCount    int       `json:"char_count"`
+	IsCrossRef   bool      `json:"is_cross_ref,omitempty"`
+	Score        float64   `json:"score,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// TOCBranch summarizes a direct child category under the current TOC node.
+type TOCBranch struct {
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	DocCount      int    `json:"doc_count"`
+	SubtopicCount int    `json:"subtopic_count"`
+}
+
+// TOCNodeResponse is the Entry-Point & Hierarchical Table of Contents view at a category path.
+type TOCNodeResponse struct {
+	Namespace          string               `json:"namespace"`
+	CurrentPath        string               `json:"current_path"`
+	ParentPath         string               `json:"parent_path"`
+	Breadcrumbs        []string             `json:"breadcrumbs"`
+	TotalDocsInSubtree int                  `json:"total_docs_in_subtree"`
+	Branches           []TOCBranch          `json:"branches"`
+	Documents          []DocumentIndexEntry `json:"documents"`
+	TOCMarkdown        string               `json:"toc_markdown"`
+}
+
+// DocumentSection represents a reconstructed logical section (de-overlapped chunks under a heading).
+type DocumentSection struct {
+	Heading       string `json:"heading"`
+	Content       string `json:"content"`
+	TokenEstimate int    `json:"token_estimate"`
+	ChunkStart    int    `json:"chunk_start"`
+	ChunkEnd      int    `json:"chunk_end"`
+}
+
+// DocumentSectionsResponse returns clean logical sections for direct Agent/Tree-RAG reading.
+type DocumentSectionsResponse struct {
+	DocumentID   string            `json:"document_id"`
+	Title        string            `json:"title"`
+	CategoryPath string            `json:"category_path"`
+	Summary      string            `json:"summary,omitempty"`
+	TOCOutline   []string          `json:"toc_outline,omitempty"`
+	TotalTokens  int               `json:"total_tokens"`
+	Sections     []DocumentSection `json:"sections"`
 }
 
 // SearchRequest is the payload for POST /api/v1/rag/search (retrieval-only).
@@ -76,26 +142,30 @@ type ChatMessage struct {
 
 // QueryRequest is the payload for POST /api/v1/rag/query (full RAG: retrieve + generate).
 type QueryRequest struct {
-	Query         string        `json:"query"`
-	Namespace     string        `json:"namespace,omitempty"`
-	Provider      string        `json:"provider,omitempty"`       // gemini | openai | claude | openai_compat
-	Model         string        `json:"model,omitempty"`          // Optional model override
-	EmbedProvider string        `json:"embed_provider,omitempty"` // Optional embedding provider override
-	TopK          int           `json:"top_k,omitempty"`
-	Temperature   *float64      `json:"temperature,omitempty"`
-	SystemPrompt  string        `json:"system_prompt,omitempty"`
-	History       []ChatMessage `json:"history,omitempty"`
+	Query             string        `json:"query"`
+	Namespace         string        `json:"namespace,omitempty"`
+	Provider          string        `json:"provider,omitempty"`           // gemini | openai | claude | openai_compat
+	Model             string        `json:"model,omitempty"`              // Optional model override
+	EmbedProvider     string        `json:"embed_provider,omitempty"`     // Optional embedding provider override
+	RetrievalStrategy string        `json:"retrieval_strategy,omitempty"` // "" | "hybrid" | "tree_index" | "auto"
+	MaxContextTokens  int           `json:"max_context_tokens,omitempty"`
+	TopK              int           `json:"top_k,omitempty"`
+	Temperature       *float64      `json:"temperature,omitempty"`
+	SystemPrompt      string        `json:"system_prompt,omitempty"`
+	History           []ChatMessage `json:"history,omitempty"`
 }
 
 // QueryResponse is returned by POST /api/v1/rag/query with grounded answer & citations.
 type QueryResponse struct {
-	Answer        string           `json:"answer"`
-	Provider      string           `json:"provider"`
-	Model         string           `json:"model"`
-	EmbedProvider string           `json:"embed_provider,omitempty"`
-	RetrievalMode string           `json:"retrieval_mode"` // hybrid_rrf | keyword_fts
-	Citations     []RetrievedChunk `json:"citations"`
-	LatencyMs     int64            `json:"latency_ms"`
+	Answer           string           `json:"answer"`
+	Provider         string           `json:"provider"`
+	Model            string           `json:"model"`
+	EmbedProvider    string           `json:"embed_provider,omitempty"`
+	RetrievalMode    string           `json:"retrieval_mode"` // hybrid_rrf | keyword_fts | tree_index
+	TreeTrace        []string         `json:"tree_trace,omitempty"`
+	ContextTokensEst int              `json:"context_tokens_est,omitempty"`
+	Citations        []RetrievedChunk `json:"citations"`
+	LatencyMs        int64            `json:"latency_ms"`
 }
 
 // ProviderConfigRecord persists dynamic AI provider credentials in `rag.provider_configs`.
@@ -114,4 +184,5 @@ type RAGStats struct {
 	ChunkCount     int64 `json:"chunk_count"`
 	EmbeddedChunks int64 `json:"embedded_chunks"`
 	Namespaces     int64 `json:"namespaces"`
+	CategoryCount  int64 `json:"category_count"`
 }
