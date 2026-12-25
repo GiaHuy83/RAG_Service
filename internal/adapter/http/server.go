@@ -534,7 +534,6 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if isToken {
 		req.Namespace = lockedNS
 		req.CallerRoles = nil
-		req.SystemPrompt = "" // Untrusted frontend scope tokens may never override SystemPrompt
 		req.Scope = &sc
 	} else if sc.BypassRBAC || len(sc.CallerRoles) > 0 {
 		req.Scope = &sc
