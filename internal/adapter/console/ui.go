@@ -332,8 +332,8 @@ const consoleHTML = `<!DOCTYPE html>
       <label class="toggle-row" style="margin-bottom:8px;"><input id="in-autoclassify" type="checkbox" checked /> <span>Tự động phân loại Category Path &amp; Summary bằng AI khi nạp</span></label>
       <label class="toggle-row" style="margin-bottom:12px;"><input id="in-upsert" type="checkbox" /> <span>Upsert theo Source (Bỏ qua OCR/Embed nếu file không đổi)</span></label>
       <div class="row-2">
-        <div class="form-group"><label>Chunk Size (ký tự)</label><input id="in-size" type="number" value="800" /></div>
-        <div class="form-group"><label>Chunk Overlap (ký tự)</label><input id="in-overlap" type="number" value="150" /></div>
+        <div class="form-group"><label>Chunk Size (800 – 1200 ký tự)</label><input id="in-size" type="number" min="800" max="1200" step="50" value="800" /></div>
+        <div class="form-group"><label>Chunk Overlap (0 – 300 ký tự)</label><input id="in-overlap" type="number" min="0" max="300" step="10" value="150" /></div>
       </div>
       <div class="form-group">
         <label>Hoặc nạp trực tiếp từ File Service (<code>file_id</code> — đã upload lên R2/Supabase Storage)</label>
@@ -769,9 +769,7 @@ const consoleHTML = `<!DOCTYPE html>
     function readFileIntoForm(ev) {
       const file = ev.target.files[0];
       if (!file) return;
-      if (!document.getElementById("in-title").value) {
-        document.getElementById("in-title").value = file.name.replace(/\.[^.]+$/, "");
-      }
+      document.getElementById("in-title").value = file.name.replace(/\.[^.]+$/, "");
       if (isBinaryOCRFile(file)) {
         document.getElementById("ocr-box").classList.remove("hidden");
         document.getElementById("in-content").value = "";
@@ -809,6 +807,13 @@ const consoleHTML = `<!DOCTYPE html>
     }
 
     async function submitIngest() {
+      const chunkSizeVal = parseInt(document.getElementById("in-size").value, 10);
+      if (isNaN(chunkSizeVal) || chunkSizeVal < 800 || chunkSizeVal > 1200) {
+        toast("Chunk Size chỉ hợp lệ trong khoảng 800 đến 1200 ký tự!");
+        document.getElementById("in-size").focus();
+        return;
+      }
+      const chunkOverlapVal = Math.max(0, Math.min(300, parseInt(document.getElementById("in-overlap").value, 10) || 150));
       const btn = document.getElementById("btn-ingest");
       btn.disabled = true; btn.textContent = "Đang xử lý OCR / Chunking & Embedding...";
       try {
@@ -833,8 +838,8 @@ const consoleHTML = `<!DOCTYPE html>
               auto_classify: document.getElementById("in-autoclassify").checked,
               ocr_mode: document.getElementById("in-ocrmode").value,
               ocr_provider: document.getElementById("in-ocrprov").value,
-              chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
-              chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150
+              chunk_size: chunkSizeVal,
+              chunk_overlap: chunkOverlapVal
             })
           });
           res = out.document;
@@ -853,8 +858,8 @@ const consoleHTML = `<!DOCTYPE html>
           fd.append("auto_classify", document.getElementById("in-autoclassify").checked ? "true" : "false");
           fd.append("ocr_mode", document.getElementById("in-ocrmode").value);
           fd.append("ocr_provider", document.getElementById("in-ocrprov").value);
-          fd.append("chunk_size", document.getElementById("in-size").value || "800");
-          fd.append("chunk_overlap", document.getElementById("in-overlap").value || "150");
+          fd.append("chunk_size", String(chunkSizeVal));
+          fd.append("chunk_overlap", String(chunkOverlapVal));
           const out = await apiFetch("/api/v1/documents/upload", { method: "POST", body: fd });
           res = out.document;
           toast("Upload & OCR (" + out.extraction_method + ") thành công " + res.chunk_count + " chunks!");
@@ -872,8 +877,8 @@ const consoleHTML = `<!DOCTYPE html>
               upsert_by_source: document.getElementById("in-upsert").checked,
               summary: document.getElementById("in-summary").value.trim(),
               auto_classify: document.getElementById("in-autoclassify").checked,
-              chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
-              chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150,
+              chunk_size: chunkSizeVal,
+              chunk_overlap: chunkOverlapVal,
               content: document.getElementById("in-content").value
             })
           });

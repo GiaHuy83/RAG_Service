@@ -156,11 +156,16 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 	if strings.TrimSpace(req.ContentType) == "" {
 		req.ContentType = "text/markdown"
 	}
-	if req.ChunkSize <= 0 {
+	if req.ChunkSize == 0 {
 		req.ChunkSize = s.defaultChunkSize
+	} else if req.ChunkSize < 800 || req.ChunkSize > 1200 {
+		return nil, fmt.Errorf("%w: chunk_size must be between 800 and 1200 characters (got %d)", domain.ErrInvalidInput, req.ChunkSize)
 	}
 	if req.ChunkOverlap <= 0 {
 		req.ChunkOverlap = s.defaultChunkOverlap
+	}
+	if req.ChunkOverlap >= req.ChunkSize {
+		req.ChunkOverlap = req.ChunkSize / 5
 	}
 
 	sum := sha256.Sum256([]byte(req.Content))

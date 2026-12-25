@@ -536,4 +536,22 @@ func TestFileServiceIntegrationAndRBACOriginalDownload(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://r2.example/signed/file_fin_999") {
 		t.Fatalf("finance GET /original = %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 3. ChunkSize outside 800..1200 must be rejected with 400 invalid_input
+	for _, badSize := range []int{500, 1500, 100000000} {
+		badBody, _ := json.Marshal(domain.IngestDocumentRequest{
+			Namespace:     "corp",
+			Title:         "Bad Chunk Doc",
+			Content:       "Some valid content.",
+			ChunkSize:     badSize,
+			EmbedProvider: "none",
+		})
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/documents", bytes.NewReader(badBody))
+		r.Header.Set("X-API-Key", "rag-key")
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "800 and 1200") {
+			t.Fatalf("chunk_size=%d expected 400 (800 and 1200), got %d: %s", badSize, w.Code, w.Body.String())
+		}
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -95,6 +96,8 @@ var (
 	bfRangeLineRe    = regexp.MustCompile(`<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>`)
 	numberedTitleRe  = regexp.MustCompile(`^(\d+(\.\d+)*|[IVXLCDM]+)\.\s+\S+`)
 	vietHeadingRe    = regexp.MustCompile(`^(?i)(chương|điều|phần|mục)\s+[0-9IVXLCDM]+`)
+	pageFooterRe     = regexp.MustCompile(`(?i)^(page|trang)\s+\d+(\s*(of|/)\s*\d+)?$|^-\s*\d+\s*-$`)
+	bulletPrefixRe   = regexp.MustCompile(`^[•●▪■◦▪‣]\s*`)
 	multiNewlineRe   = regexp.MustCompile(`\n{3,}`)
 	multiSpaceLineRe = regexp.MustCompile(`[ \t]{2,}`)
 )
@@ -288,6 +291,19 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 	var lastLiteral string
 	var lastArray []string
 	var pendingNums []float64
+	var lastTmY float64
+	hasLastTmY := false
+
+	writeSpaceIfNeeded := func() {
+		if out.Len() == 0 {
+			return
+		}
+		cur := out.String()
+		last := cur[len(cur)-1]
+		if last != ' ' && last != '\n' && last != '\t' && last != '(' && last != '[' && last != '/' && last != '-' {
+			out.WriteByte(' ')
+		}
+	}
 
 	skipWS := func() {
 		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
@@ -381,15 +397,41 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 		case "T*":
 			out.WriteByte('\n')
 		case "Td", "TD":
-			if len(pendingNums) >= 2 && pendingNums[len(pendingNums)-1] != 0 {
-				out.WriteByte('\n')
-			} else {
-				out.WriteByte(' ')
+			if len(pendingNums) >= 2 {
+				tx := pendingNums[len(pendingNums)-2]
+				ty := pendingNums[len(pendingNums)-1]
+				absY := math.Abs(ty)
+				if absY > 20 {
+					out.WriteString("\n\n")
+				} else if absY > 2.5 {
+					out.WriteByte('\n')
+				} else if tx > 2.0 {
+					writeSpaceIfNeeded()
+				}
 			}
 		case "Tm":
-			out.WriteByte('\n')
+			if len(pendingNums) >= 6 {
+				y := pendingNums[len(pendingNums)-1]
+				if !hasLastTmY {
+					hasLastTmY = true
+					lastTmY = y
+				} else {
+					dy := math.Abs(y - lastTmY)
+					if dy > 22 {
+						out.WriteString("\n\n")
+					} else if dy > 2.5 {
+						out.WriteByte('\n')
+					} else {
+						writeSpaceIfNeeded()
+					}
+					lastTmY = y
+				}
+			}
 		case "ET":
-			out.WriteByte('\n')
+			if out.Len() > 0 {
+				out.WriteByte('\n')
+			}
+			hasLastTmY = false
 		}
 		pendingNums = nil
 	}
@@ -578,36 +620,115 @@ func readPDFArray(s string, start int, cmap map[string]string) ([]string, int) {
 	return parts, i
 }
 
-// PromoteHeadings cleans whitespace and converts obvious standalone section titles into Markdown ## headings.
+// PromoteHeadings cleans mojibake, joins broken PDF soft-wraps, strips running page footers,
+// normalizes bullet points, and converts standalone section titles into clean Markdown ## headings.
 func PromoteHeadings(text string) string {
+	text = cleanPDFMojibake(text)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
-	lines := strings.Split(text, "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	// Repair hyphenated line wraps: "inter-\nface" -> "interface"
+	text = regexp.MustCompile(`([A-Za-zÀ-ỹ])-\n([a-zà-ỹ])`).ReplaceAllString(text, "$1$2")
+
+	rawLines := strings.Split(text, "\n")
 	hasMarkdownHeadings := false
-	for _, l := range lines {
+	for _, l := range rawLines {
 		if strings.HasPrefix(strings.TrimSpace(l), "#") {
 			hasMarkdownHeadings = true
 			break
 		}
 	}
 
-	cleaned := make([]string, 0, len(lines))
-	for _, raw := range lines {
+	// Pass 1: clean individual lines & drop standalone page numbers
+	lines := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
 		line := multiSpaceLineRe.ReplaceAllString(strings.TrimSpace(raw), " ")
 		if line == "" {
-			cleaned = append(cleaned, "")
+			lines = append(lines, "")
 			continue
 		}
-		if !hasMarkdownHeadings && utf8.RuneCountInString(line) <= 90 && !strings.HasSuffix(line, ".") && !strings.HasSuffix(line, ",") {
+		if pageFooterRe.MatchString(line) {
+			continue
+		}
+		if bulletPrefixRe.MatchString(line) {
+			line = "- " + strings.TrimSpace(bulletPrefixRe.ReplaceAllString(line, ""))
+		}
+		lines = append(lines, line)
+	}
+
+	// Pass 2: reflow soft-wrapped lines inside paragraphs & promote headings
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if line == "" {
+			out = append(out, "")
+			continue
+		}
+		isHeading := strings.HasPrefix(line, "#")
+		if !isHeading && !hasMarkdownHeadings && utf8.RuneCountInString(line) <= 90 &&
+			!strings.HasSuffix(line, ".") && !strings.HasSuffix(line, ",") && !strings.HasSuffix(line, ";") {
 			if vietHeadingRe.MatchString(line) || numberedTitleRe.MatchString(line) {
 				line = "## " + line
+				isHeading = true
 			} else if isMostlyUppercase(line) && utf8.RuneCountInString(line) >= 5 {
 				line = "## " + line
+				isHeading = true
 			}
 		}
-		cleaned = append(cleaned, line)
+
+		isList := strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || numberedTitleRe.MatchString(line)
+		isTable := strings.HasPrefix(line, "|")
+		if isHeading {
+			if len(out) > 0 && out[len(out)-1] != "" {
+				out = append(out, "")
+			}
+			out = append(out, line, "")
+			continue
+		}
+		if !isList && !isTable && len(out) > 0 {
+			prev := out[len(out)-1]
+			if prev != "" && !strings.HasPrefix(prev, "#") && !strings.HasPrefix(prev, "|") && shouldMergeWrappedLine(prev, line) {
+				out[len(out)-1] = prev + " " + line
+				continue
+			}
+		}
+		out = append(out, line)
 	}
-	joined := strings.Join(cleaned, "\n")
+
+	joined := strings.Join(out, "\n")
 	return strings.TrimSpace(multiNewlineRe.ReplaceAllString(joined, "\n\n"))
+}
+
+func shouldMergeWrappedLine(prev, next string) bool {
+	if strings.HasSuffix(prev, ".") || strings.HasSuffix(prev, "!") || strings.HasSuffix(prev, "?") || strings.HasSuffix(prev, ":") {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(next)
+	if r == utf8.RuneError {
+		return false
+	}
+	// Merge if next line starts with lowercase letter, punctuation, or prev is a short broken fragment
+	if unicode.IsLower(r) || r == ',' || r == '.' || r == ')' || r == ';' {
+		return true
+	}
+	return utf8.RuneCountInString(prev) < 40 && utf8.RuneCountInString(next) < 60
+}
+
+var mojibakeReplacer = strings.NewReplacer(
+	"â€“", "–",
+	"â€”", "—",
+	"â€˜", "'",
+	"â€™", "'",
+	"â€œ", "\"",
+	"â€\u009d", "\"",
+	"â€¢", "- ",
+	"Â©", "©",
+	"Â®", "®",
+	"Â ", " ",
+	"\uFFFD", "",
+	"ï¿½", "",
+)
+
+func cleanPDFMojibake(s string) string {
+	return mojibakeReplacer.Replace(s)
 }
 
 func isMostlyUppercase(s string) bool {

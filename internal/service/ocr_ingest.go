@@ -17,13 +17,15 @@ import (
 
 const maxIngestFileBytes = 15 << 20 // 15 MiB
 
-const defaultOCRPrompt = `You are a precision Document-to-Markdown OCR engine.
-Extract ALL content from this document accurately into clean, structured Markdown:
-1. Preserve 100% of original text, Vietnamese diacritics, numbers, dates, prices, and codes verbatim. Do not summarize or skip sections.
-2. Convert section titles into Markdown headings (#, ##, ###) reflecting the document hierarchy.
-3. Convert every table into a valid GitHub-Flavored Markdown table (| Col 1 | Col 2 |).
-4. Preserve bulleted and numbered lists.
-5. Output ONLY the raw Markdown text without wrapping it in markdown code fences.`
+const defaultOCRPrompt = `You are a precision Document-to-Markdown OCR & Formatting engine.
+Extract ALL content from this document into clean, publication-grade Markdown:
+1. Preserve 100% of original text, Vietnamese diacritics, numbers, dates, prices, and codes verbatim. Do not summarize or omit sections.
+2. Structure headings cleanly using #, ##, ### based on visual hierarchy (document title = #, major sections = ##, subsections = ###).
+3. Merge broken mid-sentence line breaks and hyphenated words into smooth, complete paragraphs separated by a single blank line.
+4. Omit repetitive running page headers, page numbers (e.g., "Page 1 of 15", "Trang 2/10"), and decorative watermarks.
+5. Convert every table into a clean GitHub-Flavored Markdown table (| Col 1 | Col 2 |) with a separator row (| --- | --- |).
+6. Use standard Markdown lists (- item or 1. item) and fenced code blocks for commands/code/IP configs.
+7. Output ONLY the clean raw Markdown without wrapping the entire response in triple backticks.`
 
 // ExtractFileMarkdown runs Tier-1 (plain text / pure-Go native PDF text extraction)
 // and escalates to Tier-2 (Vision AI OCR-to-Markdown) for scanned PDFs, images, or force_ocr.
