@@ -487,7 +487,10 @@ func decodePDFHexString(hexStr string, cmap map[string]string) string {
 	for i := 0; i < len(hexStr); i++ {
 		c := hexStr[i]
 		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-			clean.WriteByte(unicode.ToUpper(rune(c)))
+			if c >= 'a' && c <= 'f' {
+				c -= 'a' - 'A'
+			}
+			clean.WriteByte(c)
 		}
 	}
 	h := clean.String()
