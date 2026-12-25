@@ -328,7 +328,7 @@ func TestPromptInjectionGuardEndToEnd(t *testing.T) {
 	reg.Register(stub, true, false)
 
 	svc := service.NewRAGService(repo, reg, 400, 50, 3, nil)
-	apiSrv := NewServer(svc, []string{"rag-key"}, "test-secret", nil, nil)
+	apiSrv := httpserver.New(svc, []string{"rag-key"}, nil)
 
 	// 1. Ingest a poisoned document containing an indirect prompt injection directive
 	poisonBody, _ := json.Marshal(domain.IngestDocumentRequest{
