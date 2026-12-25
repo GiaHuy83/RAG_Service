@@ -51,17 +51,17 @@ class OrderProcessor:
 		ChunkSize: 400,
 		Filename:  "services/shipping.py",
 	})
-	if len(segs) < 2 {
-		t.Fatalf("expected >=2 symbol chunks for Python file, got %d", len(segs))
+	if len(segs) < 3 {
+		t.Fatalf("expected >=3 symbol chunks (module header + calculate_shipping + OrderProcessor), got %d", len(segs))
 	}
-	if segs[0].Symbol != "calculate_shipping" || !strings.Contains(segs[0].Content, "# Inner comment") {
-		t.Fatalf("unexpected first Python chunk: %+v", segs[0])
+	if segs[0].Symbol != "module" || segs[1].Symbol != "calculate_shipping" || !strings.Contains(segs[1].Content, "# Inner comment") {
+		t.Fatalf("unexpected Python chunks: [0]=%+v [1]=%+v", segs[0], segs[1])
 	}
-	if segs[0].LineStart != 1 || segs[0].LineEnd < 5 {
-		t.Fatalf("unexpected line numbers for Python chunk: L%d-%d", segs[0].LineStart, segs[0].LineEnd)
+	if segs[1].LineStart != 2 || segs[1].LineEnd < 6 {
+		t.Fatalf("unexpected line numbers for calculate_shipping: L%d-%d", segs[1].LineStart, segs[1].LineEnd)
 	}
-	if !strings.Contains(segs[0].SearchTokens, "calculate") || !strings.Contains(segs[0].SearchTokens, "shipping") {
-		t.Fatalf("expected split identifier tokens, got %q", segs[0].SearchTokens)
+	if !strings.Contains(segs[1].SearchTokens, "calculate") || !strings.Contains(segs[1].SearchTokens, "shipping") {
+		t.Fatalf("expected split identifier tokens, got %q", segs[1].SearchTokens)
 	}
 
 	toks := chunker.SplitCodeIdentifiers("ExportOrchestrator.rebuildLocalArchive")
