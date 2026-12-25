@@ -271,6 +271,7 @@ type QueryResponse struct {
 	Citations        []RetrievedChunk `json:"citations"`
 	WebSearchUsed    bool             `json:"web_search_used,omitempty"`
 	WebCitations     []WebCitation    `json:"web_citations,omitempty"`
+	SecurityWarnings []string         `json:"security_warnings,omitempty"`
 	CacheHit         bool             `json:"cache_hit,omitempty"`
 	LatencyMs        int64            `json:"latency_ms"`
 }

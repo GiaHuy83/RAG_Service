@@ -534,6 +534,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if isToken {
 		req.Namespace = lockedNS
 		req.CallerRoles = nil
+		req.SystemPrompt = "" // Untrusted frontend scope tokens may never override SystemPrompt
 		req.Scope = &sc
 	} else if sc.BypassRBAC || len(sc.CallerRoles) > 0 {
 		req.Scope = &sc
@@ -568,6 +569,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if isToken {
 		req.Namespace = lockedNS
 		req.CallerRoles = nil
+		req.SystemPrompt = "" // Untrusted frontend scope tokens may never override SystemPrompt
 		req.Scope = &sc
 	} else if sc.BypassRBAC || len(sc.CallerRoles) > 0 {
 		req.Scope = &sc
@@ -584,6 +586,8 @@ func (s *Server) mapError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+	case errors.Is(err, domain.ErrPromptInjection):
+		writeError(w, http.StatusBadRequest, "prompt_injection_blocked", err.Error())
 	case errors.Is(err, domain.ErrUnauthorized):
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
 	case errors.Is(err, domain.ErrForbiddenScope):

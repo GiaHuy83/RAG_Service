@@ -118,10 +118,23 @@ func (s *RAGService) Defaults() (string, string)            { return s.registry.
 // generates 768-dim vector embeddings via the configured embedding provider (if enabled),
 // and persists the document + chunks atomically.
 func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocumentRequest) (*domain.Document, error) {
-	req.Title = strings.TrimSpace(req.Title)
-	req.Content = strings.TrimSpace(req.Content)
+	req.Title = strings.TrimSpace(StripInvisibleUnicode(req.Title))
+	rawSignals := DetectDocumentInjectionSignals(req.Content)
+	req.Content = strings.TrimSpace(StripInvisibleUnicode(req.Content))
 	if req.Title == "" || req.Content == "" {
 		return nil, fmt.Errorf("%w: title and content are required", domain.ErrInvalidInput)
+	}
+	if len(rawSignals) > 0 {
+		if req.Metadata == nil {
+			req.Metadata = map[string]string{}
+		}
+		req.Metadata["security_flag"] = "suspected_prompt_injection"
+		req.Metadata["security_signals"] = strings.Join(rawSignals, ",")
+		s.logger.Warn("ingested document contains suspected prompt injection signals",
+			"title", req.Title,
+			"source", req.Source,
+			"signals", rawSignals,
+		)
 	}
 	if strings.TrimSpace(req.Namespace) == "" {
 		req.Namespace = "default"
@@ -403,6 +416,31 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 	if req.Query == "" {
 		return nil, fmt.Errorf("%w: query is required", domain.ErrInvalidInput)
 	}
+	// Layer 1: Direct Prompt Injection Guard on query & user history
+	var securityWarnings []string
+	qGuard := InspectDirectPromptInjection(req.Query)
+	if qGuard.Blocked {
+		s.logger.Warn("blocked direct prompt injection attempt",
+			"namespace", req.Namespace,
+			"risk_score", qGuard.RiskScore,
+			"signals", qGuard.Signals,
+		)
+		return nil, fmt.Errorf("%w: detected %s", domain.ErrPromptInjection, strings.Join(qGuard.Signals, ", "))
+	}
+	req.Query = strings.TrimSpace(qGuard.Sanitized)
+	if len(qGuard.Signals) > 0 {
+		securityWarnings = append(securityWarnings, qGuard.Signals...)
+	}
+	for i := range req.History {
+		if strings.EqualFold(req.History[i].Role, "user") {
+			hGuard := InspectDirectPromptInjection(req.History[i].Content)
+			if hGuard.Blocked {
+				s.logger.Warn("blocked prompt injection in chat history", "signals", hGuard.Signals)
+				return nil, fmt.Errorf("%w: detected %s in history", domain.ErrPromptInjection, strings.Join(hGuard.Signals, ", "))
+			}
+			req.History[i].Content = hGuard.Sanitized
+		}
+	}
 	if req.Namespace == "" {
 		req.Namespace = "default"
 	}
@@ -568,7 +606,12 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		}
 	}
 
+	// Layer 2: Indirect Prompt Injection Defense — Per-request XML data fence & context sanitization
+	fenceTag := "untrusted_data_" + randomHex(4)
+	indirectSanitized := false
+
 	var ctxBuilder strings.Builder
+	ctxBuilder.WriteString("<" + fenceTag + ">\n")
 	ctxBuilder.WriteString("INTERNAL KNOWLEDGE BASE:\n")
 	if len(hits) == 0 {
 		ctxBuilder.WriteString("(No matching internal documents found for caller's scope.)\n")
@@ -585,22 +628,33 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 			if h.Heading != "" {
 				header += " > " + h.Heading
 			}
+			cleanChunk, mod := SanitizeUntrustedContext(h.Content)
+			if mod {
+				indirectSanitized = true
+			}
 			ctxBuilder.WriteString(header + "\n")
-			ctxBuilder.WriteString(h.Content + "\n\n")
+			ctxBuilder.WriteString(cleanChunk + "\n\n")
 		}
 	}
 
 	if len(webCites) > 0 {
 		ctxBuilder.WriteString("LIVE WEB SEARCH RESULTS:\n")
 		for i, wc := range webCites {
-			ctxBuilder.WriteString(fmt.Sprintf("[WEB-%d] %s (%s)\n%s\n\n", i+1, wc.Title, wc.URL, wc.Snippet))
+			cleanTitle, modT := SanitizeUntrustedContext(wc.Title)
+			cleanSnippet, modS := SanitizeUntrustedContext(wc.Snippet)
+			if modT || modS {
+				indirectSanitized = true
+			}
+			ctxBuilder.WriteString(fmt.Sprintf("[WEB-%d] %s (%s)\n%s\n\n", i+1, cleanTitle, wc.URL, cleanSnippet))
 		}
 	}
-
-	sysPrompt := strings.TrimSpace(req.SystemPrompt)
-	if sysPrompt == "" {
-		sysPrompt = defaultRAGSystemPrompt
+	ctxBuilder.WriteString("</" + fenceTag + ">\n")
+	if indirectSanitized {
+		securityWarnings = append(securityWarnings, "indirect_injection_sanitized")
+		s.logger.Warn("sanitized indirect prompt injection directives in retrieved context", "namespace", req.Namespace)
 	}
+
+	sysPrompt := BuildHardenedSystemPrompt(req.SystemPrompt, fenceTag)
 
 	maxHist := req.MaxHistoryTurns
 	if maxHist <= 0 {
@@ -633,11 +687,17 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		webCites = append(webCites, res.WebCitations...)
 	}
 
+	// Layer 3: Output Guardrails (Secret Redaction + Markdown Image Exfiltration Block)
+	cleanAnswer, outWarnings := SanitizeLLMOutput(res.Content, fenceTag)
+	if len(outWarnings) > 0 {
+		securityWarnings = append(securityWarnings, outWarnings...)
+	}
+
 	if hits == nil {
 		hits = []domain.RetrievedChunk{}
 	}
 	out := &domain.QueryResponse{
-		Answer:           res.Content,
+		Answer:           cleanAnswer,
 		Provider:         chatProv.Name(),
 		Model:            res.Model,
 		EmbedProvider:    embedProvName,
@@ -647,6 +707,7 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		Citations:        hits,
 		WebSearchUsed:    len(webCites) > 0 || enableNativeGrounding,
 		WebCitations:     webCites,
+		SecurityWarnings: securityWarnings,
 		LatencyMs:        time.Since(start).Milliseconds(),
 	}
 	if qCacheKey != "" && s.queryCache != nil {

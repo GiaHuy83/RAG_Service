@@ -566,7 +566,10 @@ const consoleHTML = `<!DOCTYPE html>
           ).join("");
           citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + (res.citations||[]).length + ' nguồn KB + ' + (res.web_citations||[]).length + ' nguồn Web (' + res.retrieval_mode + tokInfo + traceInfo + cacheTag + webTag + ' • ' + res.latency_ms + 'ms)</summary>' + kbCards + webCards + '</details>';
         }
-        box.innerHTML += '<div class="msg msg-ai"><strong>' + escapeHTML(res.provider + ' / ' + res.model) + ':</strong>\n' + escapeHTML(res.answer) + citesHTML + '</div>';
+        const secHTML = (res.security_warnings && res.security_warnings.length)
+          ? '<div style="margin-top:8px"><span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">🛡️ Prompt Guard: ' + escapeHTML(res.security_warnings.join(", ")) + '</span></div>'
+          : '';
+        box.innerHTML += '<div class="msg msg-ai"><strong>' + escapeHTML(res.provider + ' / ' + res.model) + ':</strong>\n' + escapeHTML(res.answer) + secHTML + citesHTML + '</div>';
         box.scrollTop = box.scrollHeight;
       } catch (e) {
         box.innerHTML += '<div class="msg" style="background:rgba(239,68,68,0.15);color:#fca5a5">Lỗi: ' + escapeHTML(e.message) + '</div>';
@@ -591,9 +594,12 @@ const consoleHTML = `<!DOCTYPE html>
             : '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">🔒 ' + escapeHTML(roles.join(", ")) + '</span>';
           const rolesEsc = escapeHTML(roles.join(", "));
           const catEsc = escapeHTML(d.category_path || "general");
+          const secFlagBadge = (d.metadata && d.metadata.security_flag)
+            ? ' <span class="badge" style="background:rgba(239,68,68,0.18);color:#fca5a5;">⚠️ Injection flag</span>'
+            : '';
           return ` + "`" + `<tr>
             <td class="mono">${d.id}</td>
-            <td><strong>${escapeHTML(d.title)}</strong></td>
+            <td><strong>${escapeHTML(d.title)}</strong>${secFlagBadge}</td>
             <td class="mono">${escapeHTML(d.namespace)}</td>
             <td>${roleBadge}</td>
             <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
