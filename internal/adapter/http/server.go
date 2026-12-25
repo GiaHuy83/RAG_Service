@@ -109,7 +109,7 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(s.withRateLimit(s.uploadLimiter, http.HandlerFunc(s.handleOCRPreview))))
 	s.mux.Handle("PATCH /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
 	s.mux.Handle("PUT /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
-	s.mux.Handle("GET /api/v1/documents/{id}/original", s.requireAuthOrScope(http.HandlerFunc(s.handleGetOriginalFileURL)))
+	s.mux.Handle("GET /api/v1/documents/{id}/original", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleGetOriginalFileURL)))
 	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
 
 	s.mux.Handle("POST /api/v1/auth/scope-token", s.requireAPIKey(http.HandlerFunc(s.handleIssueScopeToken)))
@@ -333,6 +333,16 @@ func (s *Server) handleIngestFromFileService(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
+}
+
+func splitCSVParam(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(strings.TrimSpace(raw), ",") {
+		if tp := strings.TrimSpace(p); tp != "" {
+			out = append(out, tp)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleGetOriginalFileURL(w http.ResponseWriter, r *http.Request) {

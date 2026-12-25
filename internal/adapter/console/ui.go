@@ -1000,7 +1000,7 @@ const consoleHTML = `<!DOCTYPE html>
         .replace(/>/g,"&gt;")
         .replace(/"/g,"&quot;")
         .replace(/'/g,"&#39;")
-        .replace(/`/g,"&#96;");
+        .replace(/\x60/g,"&#96;");
     }
 
     if (apiKey) { document.getElementById("login-key").value = apiKey; login(); }
