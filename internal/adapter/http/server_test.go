@@ -286,7 +286,7 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "browse_knowledge_toc",
-			"arguments": map[string]any{"namespace": "app", "caller_roles": []string{"admin"}},
+			"arguments": map[string]any{"namespace": "app", "path": "general", "caller_roles": []string{"admin"}},
 		},
 	})
 	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(adminTocCall))
