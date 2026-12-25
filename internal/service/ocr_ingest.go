@@ -16,6 +16,7 @@ import (
 )
 
 const maxIngestFileBytes = 15 << 20 // 15 MiB
+const pdfParserVersion = "v2"
 
 const defaultOCRPrompt = `You are a precision Document-to-Markdown OCR & Formatting engine.
 Extract ALL content from this document into clean, publication-grade Markdown:
@@ -171,19 +172,26 @@ func (s *RAGService) runVisionOCR(
 	}, nil
 }
 
+func decodeIngestFileData(req domain.IngestFileRequest) ([]byte, error) {
+	if len(req.Data) > 0 || strings.TrimSpace(req.DataBase64) == "" {
+		return req.Data, nil
+	}
+	b64 := strings.TrimSpace(req.DataBase64)
+	if idx := strings.Index(b64, ";base64,"); idx >= 0 {
+		b64 = b64[idx+len(";base64,"):]
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid data_base64 payload: %v", domain.ErrInvalidInput, err)
+	}
+	return decoded, nil
+}
+
 // IngestFilePreviewOnly decodes base64 (if provided) and extracts Markdown without persisting to DB.
 func (s *RAGService) IngestFilePreviewOnly(ctx context.Context, req domain.IngestFileRequest) (*domain.FileExtractionResult, error) {
-	data := req.Data
-	if len(data) == 0 && strings.TrimSpace(req.DataBase64) != "" {
-		b64 := strings.TrimSpace(req.DataBase64)
-		if idx := strings.Index(b64, ";base64,"); idx >= 0 {
-			b64 = b64[idx+len(";base64,"):]
-		}
-		decoded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid data_base64 payload: %v", domain.ErrInvalidInput, err)
-		}
-		data = decoded
+	data, err := decodeIngestFileData(req)
+	if err != nil {
+		return nil, err
 	}
 	return s.ExtractFileMarkdown(ctx, req.Filename, req.ContentType, data, req.OCRMode, req.OCRProvider)
 }
@@ -191,17 +199,9 @@ func (s *RAGService) IngestFilePreviewOnly(ctx context.Context, req domain.Inges
 // IngestFile extracts Markdown from PDF/Image/Text (using 2-tier OCR) and runs the full
 // chunking, Tree-TOC classification, embedding, and persistence pipeline.
 func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileRequest) (*domain.IngestFileResponse, error) {
-	data := req.Data
-	if len(data) == 0 && strings.TrimSpace(req.DataBase64) != "" {
-		b64 := strings.TrimSpace(req.DataBase64)
-		if idx := strings.Index(b64, ";base64,"); idx >= 0 {
-			b64 = b64[idx+len(";base64,"):]
-		}
-		decoded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid data_base64 payload: %v", domain.ErrInvalidInput, err)
-		}
-		data = decoded
+	data, err := decodeIngestFileData(req)
+	if err != nil {
+		return nil, err
 	}
 
 	ns := strings.TrimSpace(req.Namespace)
@@ -217,12 +217,22 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 	rawHash := hex.EncodeToString(rawSum[:])
 
 	// Pre-OCR Dedupe: skip expensive Tier-2 Vision AI OCR + Embedding if identical file bytes were already ingested
+	// (unless caller explicitly requested force_ocr or native PDF parser was upgraded).
 	if req.UpsertBySource && req.Source != "" {
 		if existing, err := s.repo.GetDocumentBySource(ctx, ns, source); err == nil && existing != nil {
-			if existing.Metadata != nil && existing.Metadata["raw_file_hash"] == rawHash {
+			wantForceOCR := strings.EqualFold(strings.TrimSpace(req.OCRMode), "force_ocr")
+			prevMethod := ""
+			prevVer := ""
+			if existing.Metadata != nil {
+				prevMethod = existing.Metadata["extraction_method"]
+				prevVer = existing.Metadata["pdf_parser_version"]
+			}
+			staleNative := prevMethod == "pdf_native_text" && prevVer != pdfParserVersion
+			upgradeToVision := wantForceOCR && prevMethod != "vision_ai_ocr"
+			if existing.Metadata != nil && existing.Metadata["raw_file_hash"] == rawHash && !staleNative && !upgradeToVision {
 				return &domain.IngestFileResponse{
 					Document:         existing,
-					ExtractionMethod: existing.Metadata["extraction_method"],
+					ExtractionMethod: prevMethod,
 					OCRProvider:      existing.Metadata["ocr_provider"],
 					EstimatedPages:   1,
 					ExtractedPreview: existing.Summary,
@@ -255,6 +265,7 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 	}
 	meta["raw_file_hash"] = rawHash
 	meta["extraction_method"] = extRes.ExtractionMethod
+	meta["pdf_parser_version"] = pdfParserVersion
 	meta["estimated_pages"] = strconv.Itoa(extRes.EstimatedPages)
 	if extRes.OCRProvider != "" {
 		meta["ocr_provider"] = extRes.OCRProvider
