@@ -291,8 +291,10 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 	var lastLiteral string
 	var lastArray []string
 	var pendingNums []float64
-	var lastTmY float64
-	hasLastTmY := false
+	var lastTmX, lastTmY float64
+	var lastEmittedLen int
+	var fontSize float64 = 11
+	hasLastTm := false
 
 	writeSpaceIfNeeded := func() {
 		if out.Len() == 0 {
@@ -378,24 +380,32 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 		}
 
 		switch tok {
+		case "Tf":
+			if len(pendingNums) >= 1 && pendingNums[len(pendingNums)-1] > 2 && pendingNums[len(pendingNums)-1] < 72 {
+				fontSize = pendingNums[len(pendingNums)-1]
+			}
 		case "Tj":
 			if lastLiteral != "" {
 				out.WriteString(lastLiteral)
+				lastEmittedLen += utf8.RuneCountInString(lastLiteral)
 				lastLiteral = ""
 			}
 		case "'", `"`:
 			out.WriteByte('\n')
 			if lastLiteral != "" {
 				out.WriteString(lastLiteral)
+				lastEmittedLen = utf8.RuneCountInString(lastLiteral)
 				lastLiteral = ""
 			}
 		case "TJ":
 			for _, part := range lastArray {
 				out.WriteString(part)
+				lastEmittedLen += utf8.RuneCountInString(part)
 			}
 			lastArray = nil
 		case "T*":
 			out.WriteByte('\n')
+			lastEmittedLen = 0
 		case "Td", "TD":
 			if len(pendingNums) >= 2 {
 				tx := pendingNums[len(pendingNums)-2]
@@ -403,18 +413,23 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 				absY := math.Abs(ty)
 				if absY > 20 {
 					out.WriteString("\n\n")
+					lastEmittedLen = 0
 				} else if absY > 2.5 {
 					out.WriteByte('\n')
-				} else if tx > 2.0 {
+					lastEmittedLen = 0
+				} else if tx > fontSize*0.25 {
 					writeSpaceIfNeeded()
 				}
+				lastTmX += tx
+				lastTmY += ty
+				hasLastTm = true
 			}
 		case "Tm":
 			if len(pendingNums) >= 6 {
+				x := pendingNums[len(pendingNums)-2]
 				y := pendingNums[len(pendingNums)-1]
-				if !hasLastTmY {
-					hasLastTmY = true
-					lastTmY = y
+				if !hasLastTm {
+					hasLastTm = true
 				} else {
 					dy := math.Abs(y - lastTmY)
 					if dy > 22 {
@@ -422,16 +437,20 @@ func extractContentStreamText(raw []byte, cmap map[string]string) string {
 					} else if dy > 2.5 {
 						out.WriteByte('\n')
 					} else {
-						writeSpaceIfNeeded()
+						// Same horizontal line across BT/ET or Tm jumps: only insert space if X actually jumped past previous text
+						estPrevEnd := lastTmX + float64(lastEmittedLen)*fontSize*0.48
+						if x-estPrevEnd > fontSize*0.22 {
+							writeSpaceIfNeeded()
+						}
 					}
-					lastTmY = y
 				}
+				lastTmX = x
+				lastTmY = y
+				lastEmittedLen = 0
 			}
 		case "ET":
-			if out.Len() > 0 {
-				out.WriteByte('\n')
-			}
-			hasLastTmY = false
+			// Do NOT emit a newline or reset lastTmY on ET: Word/Acrobat emit separate BT...ET blocks
+			// for individual words or letter fragments on the exact same horizontal line.
 		}
 		pendingNums = nil
 	}
@@ -521,7 +540,45 @@ func readPDFLiteral(s string, start int) (string, int) {
 		}
 		return string(utf16.Decode(u16)), i
 	}
-	return string(raw), i
+	if utf8.Valid(raw) {
+		return string(raw), i
+	}
+	return decodeWinAnsi(raw), i
+}
+
+// decodeWinAnsi maps single-byte Windows-1252 / PDF WinAnsiEncoding bytes into clean UTF-8.
+func decodeWinAnsi(raw []byte) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, c := range raw {
+		if c < 0x80 {
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case 0x80:
+			b.WriteRune('€')
+		case 0x85:
+			b.WriteString("...")
+		case 0x91, 0x92:
+			b.WriteByte('\'')
+		case 0x93, 0x94:
+			b.WriteByte('"')
+		case 0x95:
+			b.WriteRune('•')
+		case 0x96:
+			b.WriteRune('–')
+		case 0x97:
+			b.WriteRune('—')
+		case 0x99:
+			b.WriteString("™")
+		default:
+			if c >= 0xA0 {
+				b.WriteRune(rune(c))
+			}
+		}
+	}
+	return b.String()
 }
 
 func decodePDFHexString(hexStr string, cmap map[string]string) string {

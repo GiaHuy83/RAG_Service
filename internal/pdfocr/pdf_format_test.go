@@ -21,3 +21,26 @@ func TestPromoteHeadings_CleansMojibakeAndReflowsLines(t *testing.T) {
 		t.Fatalf("expected bullet normalized & reflowed, got %q", got)
 	}
 }
+
+func TestExtractContentStreamText_MergesSameLineBTBlocksAndWinAnsi(t *testing.T) {
+	// Simulates Microsoft Word PDF output: separate BT..ET blocks on the same Y=700 line
+	// for mid-word fragments ("U" + "sing", "documen" + "t") and WinAnsi 0xA9 copyright byte.
+	stream := []byte(
+		"BT /F1 11 Tf 1 0 0 1 72 700 Tm (U) Tj ET\n" +
+			"BT /F1 11 Tf 1 0 0 1 78 700 Tm (sing Packet Tracer) Tj ET\n" +
+			"BT /F1 11 Tf 1 0 0 1 72 680 Tm (\xa9 2019 Cisco documen) Tj ET\n" +
+			"BT /F1 11 Tf 1 0 0 1 170 680 Tm (t is Public.) Tj ET\n" +
+			"BT /F1 11 Tf 1 0 0 1 72 640 Tm (Page 2 of 15) Tj ET\n",
+	)
+	raw := extractContentStreamText(stream, nil)
+	got := PromoteHeadings(raw)
+	if !strings.Contains(got, "Using Packet Tracer") {
+		t.Fatalf("expected 'Using Packet Tracer' joined without newline/space break, got %q", got)
+	}
+	if !strings.Contains(got, "© 2019 Cisco document is Public.") {
+		t.Fatalf("expected WinAnsi copyright & joined 'document', got %q", got)
+	}
+	if strings.Contains(got, "Page 2 of 15") {
+		t.Fatalf("expected 'Page 2 of 15' stripped, got %q", got)
+	}
+}
