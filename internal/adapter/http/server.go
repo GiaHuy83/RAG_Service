@@ -50,6 +50,16 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	}
 }
 
+func (rl *rateLimiter) setLimit(limit int) {
+	if rl == nil || limit <= 0 {
+		return
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.limit = limit
+	rl.entries = make(map[string]*rateWindow)
+}
+
 func (rl *rateLimiter) allow(key string) bool {
 	if rl == nil || rl.limit <= 0 {
 		return true
@@ -131,10 +141,10 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 // SetRateLimits overrides default per-minute rate limits (useful for tests or custom deployment quotas).
 func (s *Server) SetRateLimits(queryPerMin, uploadPerMin int) {
 	if queryPerMin > 0 {
-		s.queryLimiter = newRateLimiter(queryPerMin, time.Minute)
+		s.queryLimiter.setLimit(queryPerMin)
 	}
 	if uploadPerMin > 0 {
-		s.uploadLimiter = newRateLimiter(uploadPerMin, time.Minute)
+		s.uploadLimiter.setLimit(uploadPerMin)
 	}
 }
 
