@@ -67,12 +67,13 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 
 	// 5. Ingest categorized doc & test /api/v1/kb/toc, /api/v1/kb/index-search, /sections & MCP tools
 	doc, err := svc.IngestDocument(context.Background(), domain.IngestDocumentRequest{
-		Title:        "Hướng dẫn API Gateway",
-		Namespace:    "default",
-		CategoryPath: "platform/gateway",
-		CrossPaths:   []string{"architecture"},
-		Summary:      "Tổng quan định tuyến Single Gateway.",
-		Content:      "# Định tuyến\nMọi request đi qua Caddy.\n\n# Bảo mật\nXác thực bằng X-API-Key.",
+		Title:         "Hướng dẫn API Gateway",
+		Namespace:     "default",
+		CategoryPath:  "platform/gateway",
+		CrossPaths:    []string{"architecture"},
+		EmbedProvider: "none",
+		Summary:       "Tổng quan định tuyến Single Gateway.",
+		Content:       "# Định tuyến\nMọi request đi qua Caddy.\n\n# Bảo mật\nXác thực bằng X-API-Key.",
 	})
 	if err != nil {
 		t.Fatalf("IngestDocument failed: %v", err)

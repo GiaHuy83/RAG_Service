@@ -102,10 +102,13 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 		return nil, fmt.Errorf("%w: content produced zero chunks", domain.ErrInvalidInput)
 	}
 
-	embedProv, embedErr := s.registry.GetEmbed(req.EmbedProvider)
+	var embedProv domain.AIProvider
 	embedProviderName := ""
-	if embedErr == nil && embedProv != nil {
-		embedProviderName = embedProv.Name()
+	if !strings.EqualFold(strings.TrimSpace(req.EmbedProvider), "none") {
+		if ep, embedErr := s.registry.GetEmbed(req.EmbedProvider); embedErr == nil && ep != nil {
+			embedProv = ep
+			embedProviderName = ep.Name()
+		}
 	}
 
 	chunks := make([]domain.Chunk, 0, len(segments))

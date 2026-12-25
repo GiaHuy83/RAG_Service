@@ -173,11 +173,12 @@ func TestRAGService_TreeIndexHierarchyCrossRefAndScale(t *testing.T) {
 			cat = "general/guides"
 		}
 		_, err := svc.IngestDocument(ctx, domain.IngestDocumentRequest{
-			Title:        fmt.Sprintf("Tài liệu vận hành #%d", i),
-			Namespace:    "shop",
-			CategoryPath: cat,
-			Summary:      fmt.Sprintf("Hướng dẫn quy trình nội bộ số %d.", i),
-			Content:      fmt.Sprintf("# Tổng quan\nNội dung tài liệu số %d.", i),
+			Title:         fmt.Sprintf("Tài liệu vận hành #%d", i),
+			Namespace:     "shop",
+			CategoryPath:  cat,
+			EmbedProvider: "none",
+			Summary:       fmt.Sprintf("Hướng dẫn quy trình nội bộ số %d.", i),
+			Content:       fmt.Sprintf("# Tổng quan\nNội dung tài liệu số %d.", i),
 		})
 		if err != nil {
 			t.Fatalf("ingest filler %d failed: %v", i, err)
@@ -186,12 +187,13 @@ func TestRAGService_TreeIndexHierarchyCrossRefAndScale(t *testing.T) {
 
 	// Target document lives in policies/refunds with cross_path symlink in commerce/payments
 	targetDoc, err := svc.IngestDocument(ctx, domain.IngestDocumentRequest{
-		Title:        "Chính sách hoàn tiền PayOS",
-		Namespace:    "shop",
-		CategoryPath: "policies/refunds",
-		CrossPaths:   []string{"commerce/payments"},
-		Summary:      "Quy trình hoàn tiền tự động qua cổng PayOS trong 24h.",
-		Content:      "# Điều kiện hoàn tiền\nĐơn hàng lỗi kỹ thuật được hoàn 100%.\n\n# Quy trình hoàn tiền\nHoàn tiền PayOS được xử lý trong 24 giờ sau khi xác nhận giao dịch.\n\n# Liên hệ\nGửi ticket về bộ phận CSKH.",
+		Title:         "Chính sách hoàn tiền PayOS",
+		Namespace:     "shop",
+		CategoryPath:  "policies/refunds",
+		CrossPaths:    []string{"commerce/payments"},
+		EmbedProvider: "none",
+		Summary:       "Quy trình hoàn tiền tự động qua cổng PayOS trong 24h.",
+		Content:       "# Điều kiện hoàn tiền\nĐơn hàng lỗi kỹ thuật được hoàn 100%.\n\n# Quy trình hoàn tiền\nHoàn tiền PayOS được xử lý trong 24 giờ sau khi xác nhận giao dịch.\n\n# Liên hệ\nGửi ticket về bộ phận CSKH.",
 	})
 	if err != nil {
 		t.Fatalf("ingest target failed: %v", err)
