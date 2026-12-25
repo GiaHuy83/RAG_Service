@@ -430,6 +430,15 @@ const consoleHTML = `<!DOCTYPE html>
           { key: "engine", label: "Engine (ddg | tavily | brave | native)", secret: false },
           { key: "api_key", label: "Tavily / Brave API Key (để trống nếu dùng DDG/Native)", secret: true }
         ]
+      },
+      file_service: {
+        title: "File Service Storage (qua API Gateway)",
+        supportsEmbed: false,
+        fields: [
+          { key: "api_gateway_base_url", label: "API Gateway URL (vd: https://core-platform-8zlf.onrender.com)", secret: false },
+          { key: "path_prefix", label: "File Service Path Prefix", secret: false },
+          { key: "api_key", label: "File Service X-API-Key", secret: true }
+        ]
       }
     };
 

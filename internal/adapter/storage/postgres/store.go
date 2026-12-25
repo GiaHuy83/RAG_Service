@@ -106,7 +106,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_chunks_roles ON %s USING GIN (allowed_roles)`, s.schema, s.tbl("chunks")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_chunks_hnsw ON %s USING hnsw (embedding extensions.vector_cosine_ops)`, s.schema, s.tbl("chunks")),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-			provider         TEXT PRIMARY KEY CHECK (provider IN ('gemini','openai','claude','openai_compat','web_search','classifier')),
+			provider         TEXT PRIMARY KEY CHECK (provider IN ('gemini','openai','claude','openai_compat','web_search','classifier','file_service')),
 			enabled          BOOLEAN NOT NULL DEFAULT FALSE,
 			is_default_chat  BOOLEAN NOT NULL DEFAULT FALSE,
 			is_default_embed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -114,7 +114,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`, s.tbl("provider_configs")),
 		fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS provider_configs_provider_check`, s.tbl("provider_configs")),
-		fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT provider_configs_provider_check CHECK (provider IN ('gemini','openai','claude','openai_compat','web_search','classifier'))`, s.tbl("provider_configs")),
+		fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT provider_configs_provider_check CHECK (provider IN ('gemini','openai','claude','openai_compat','web_search','classifier','file_service'))`, s.tbl("provider_configs")),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			namespace          TEXT NOT NULL DEFAULT 'default',
 			role               TEXT NOT NULL,

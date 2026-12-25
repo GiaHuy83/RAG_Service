@@ -88,8 +88,8 @@ func Load() (*Config, error) {
 			Enabled:    getEnvBool("GEMINI_ENABLED", false),
 			BaseURL:    getEnv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"),
 			APIKey:     os.Getenv("GEMINI_API_KEY"),
-			ChatModel:  getEnv("GEMINI_CHAT_MODEL", "gemini-2.5-flash"),
-			EmbedModel: getEnv("GEMINI_EMBED_MODEL", "text-embedding-004"),
+			ChatModel:  getEnv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite"),
+			EmbedModel: getEnv("GEMINI_EMBED_MODEL", "gemini-embedding-001"),
 		},
 		OpenAI: ProviderEnv{
 			Enabled:    getEnvBool("OPENAI_ENABLED", false),

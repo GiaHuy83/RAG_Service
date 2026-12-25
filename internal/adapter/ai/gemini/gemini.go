@@ -34,10 +34,10 @@ func New(cfg Config, httpClient *http.Client) *Adapter {
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	if cfg.ChatModel == "" {
-		cfg.ChatModel = "gemini-2.5-flash"
+		cfg.ChatModel = "gemini-3.5-flash-lite"
 	}
 	if cfg.EmbedModel == "" {
-		cfg.EmbedModel = "text-embedding-004"
+		cfg.EmbedModel = "gemini-embedding-001"
 	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 45 * time.Second}

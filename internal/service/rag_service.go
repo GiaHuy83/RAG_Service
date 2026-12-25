@@ -19,6 +19,7 @@ import (
 	"rag-service/internal/adapter/ai/gemini"
 	"rag-service/internal/adapter/ai/openai"
 	"rag-service/internal/adapter/classifier/laya"
+	"rag-service/internal/adapter/filesvc"
 	"rag-service/internal/adapter/websearch"
 	"rag-service/internal/chunker"
 	"rag-service/internal/domain"
@@ -921,7 +922,7 @@ func (s *RAGService) ListProviderConfigs(ctx context.Context) ([]domain.Provider
 		activeSet[p] = true
 	}
 
-	supported := []string{"gemini", "openai", "claude", "openai_compat", "web_search", "classifier"}
+	supported := []string{"gemini", "openai", "claude", "openai_compat", "web_search", "classifier", "file_service"}
 	out := make([]domain.ProviderConfigRecord, 0, len(supported))
 	for _, name := range supported {
 		rec, ok := byName[name]
@@ -950,7 +951,7 @@ func (s *RAGService) ListProviderConfigs(ctx context.Context) ([]domain.Provider
 
 func (s *RAGService) SaveProviderConfig(ctx context.Context, providerName string, enabled, defChat, defEmbed bool, incoming map[string]string) error {
 	name := strings.ToLower(strings.TrimSpace(providerName))
-	if name != "gemini" && name != "openai" && name != "claude" && name != "openai_compat" && name != "web_search" && name != "classifier" {
+	if name != "gemini" && name != "openai" && name != "claude" && name != "openai_compat" && name != "web_search" && name != "classifier" && name != "file_service" {
 		return fmt.Errorf("%w: unsupported AI provider %q", domain.ErrInvalidInput, providerName)
 	}
 
@@ -1014,6 +1015,15 @@ func (s *RAGService) applyProviderConfig(rec domain.ProviderConfigRecord) {
 		s.logger.Info("classifier provider hot-reloaded", "enabled", rec.Enabled)
 		return
 	}
+	if rec.Provider == "file_service" {
+		if !rec.Enabled || strings.TrimSpace(rec.Config["api_gateway_base_url"]) == "" || strings.TrimSpace(rec.Config["api_key"]) == "" {
+			s.fileClient = nil
+		} else {
+			s.fileClient = filesvc.New(rec.Config["api_gateway_base_url"], rec.Config["path_prefix"], rec.Config["api_key"], nil)
+		}
+		s.logger.Info("file_service provider hot-reloaded", "enabled", s.FileStorageEnabled())
+		return
+	}
 	if !rec.Enabled {
 		s.registry.Unregister(rec.Provider)
 		return
@@ -1059,8 +1069,8 @@ func defaultProviderFields(name string) map[string]string {
 		return map[string]string{
 			"base_url":    "https://generativelanguage.googleapis.com",
 			"api_key":     "",
-			"chat_model":  "gemini-2.5-flash",
-			"embed_model": "text-embedding-004",
+			"chat_model":  "gemini-3.5-flash-lite",
+			"embed_model": "gemini-embedding-001",
 		}
 	case "openai":
 		return map[string]string{
@@ -1091,6 +1101,12 @@ func defaultProviderFields(name string) map[string]string {
 		return map[string]string{
 			"base_url": "",
 			"api_key":  "",
+		}
+	case "file_service":
+		return map[string]string{
+			"api_gateway_base_url": "",
+			"path_prefix":          "/api/files",
+			"api_key":              "",
 		}
 	default:
 		return map[string]string{}
