@@ -336,6 +336,10 @@ const consoleHTML = `<!DOCTYPE html>
         <div class="form-group"><label>Chunk Overlap (ký tự)</label><input id="in-overlap" type="number" value="150" /></div>
       </div>
       <div class="form-group">
+        <label>Hoặc nạp trực tiếp từ File Service (<code>file_id</code> — đã upload lên R2/Supabase Storage)</label>
+        <input id="in-fileid" placeholder="vd: file_abc123... (để trống nếu upload từ máy hoặc dán text)" />
+      </div>
+      <div class="form-group">
         <label>Nội dung tài liệu (hỗ trợ Markdown # heading để chunk giữ ngữ cảnh)</label>
         <textarea id="in-content" placeholder="# Chương 1: Quy định chung&#10;Nội dung tài liệu..."></textarea>
       </div>
@@ -597,6 +601,9 @@ const consoleHTML = `<!DOCTYPE html>
           const secFlagBadge = (d.metadata && d.metadata.security_flag)
             ? ' <span class="badge" style="background:rgba(239,68,68,0.18);color:#fca5a5;">⚠️ Injection flag</span>'
             : '';
+          const origBtn = (d.metadata && d.metadata.file_id)
+            ? '<button class="btn-secondary btn-sm" onclick="openOriginalFile(\'' + d.id + '\')">Tải file gốc</button>'
+            : '';
           return ` + "`" + `<tr>
             <td class="mono">${d.id}</td>
             <td><strong>${escapeHTML(d.title)}</strong>${secFlagBadge}</td>
@@ -605,6 +612,7 @@ const consoleHTML = `<!DOCTYPE html>
             <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
             <td>${d.embed_provider || "FTS only"}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
             <td style="display:flex;gap:6px;flex-wrap:wrap">
+              ${origBtn}
               <button class="btn-secondary btn-sm" onclick="openPermModal('${d.id}','${escapeHTML(d.title)}','${rolesEsc}','${catEsc}')">Phân quyền</button>
               <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
               <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
@@ -624,6 +632,14 @@ const consoleHTML = `<!DOCTYPE html>
         ).join("");
         document.getElementById("chunks-modal").classList.remove("hidden");
       } catch (e) { toast("Lỗi: " + e.message); }
+    }
+
+    async function openOriginalFile(id) {
+      try {
+        const data = await apiFetch("/api/v1/documents/" + encodeURIComponent(id) + "/original");
+        if (data.url) { window.open(data.url, "_blank", "noopener,noreferrer"); }
+        else { toast("Không tìm thấy URL tải file gốc."); }
+      } catch (e) { toast("Lỗi lấy file gốc: " + e.message); }
     }
 
     async function deleteDoc(id) {
@@ -788,9 +804,33 @@ const consoleHTML = `<!DOCTYPE html>
       btn.disabled = true; btn.textContent = "Đang xử lý OCR / Chunking & Embedding...";
       try {
         const file = document.getElementById("in-file").files[0];
+        const fileID = (document.getElementById("in-fileid") ? document.getElementById("in-fileid").value.trim() : "");
         const manualContent = document.getElementById("in-content").value.trim();
         let res;
-        if (isBinaryOCRFile(file) && !manualContent) {
+        if (fileID) {
+          const out = await apiFetch("/api/v1/documents/from-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              file_id: fileID,
+              title: document.getElementById("in-title").value.trim(),
+              source: document.getElementById("in-source").value.trim(),
+              namespace: document.getElementById("in-ns").value.trim() || "default",
+              category_path: document.getElementById("in-cat").value.trim(),
+              cross_paths: document.getElementById("in-cross").value.split(",").map(s => s.trim()).filter(Boolean),
+              allowed_roles: (document.getElementById("in-roles").value || "*").split(",").map(s => s.trim()).filter(Boolean),
+              upsert_by_source: document.getElementById("in-upsert").checked,
+              summary: document.getElementById("in-summary").value.trim(),
+              auto_classify: document.getElementById("in-autoclassify").checked,
+              ocr_mode: document.getElementById("in-ocrmode").value,
+              ocr_provider: document.getElementById("in-ocrprov").value,
+              chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
+              chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150
+            })
+          });
+          res = out.document;
+          toast("Nạp từ File Service (" + out.extraction_method + ") thành công " + res.chunk_count + " chunks!");
+        } else if (isBinaryOCRFile(file) && !manualContent) {
           const fd = new FormData();
           fd.append("file", file);
           fd.append("title", document.getElementById("in-title").value.trim());

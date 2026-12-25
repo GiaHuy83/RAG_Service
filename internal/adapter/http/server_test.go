@@ -447,3 +447,93 @@ func TestPromptInjectionGuardEndToEnd(t *testing.T) {
 		t.Fatalf("expected security_warnings for indirect + output sanitization, got %v", qResp.SecurityWarnings)
 	}
 }
+
+type stubFileClient struct {
+	uploaded map[string][]byte
+}
+
+func (f *stubFileClient) Enabled() bool { return true }
+func (f *stubFileClient) Upload(_ context.Context, filename, _, _ string, data []byte) (*domain.StoredFileRef, error) {
+	if f.uploaded == nil {
+		f.uploaded = map[string][]byte{}
+	}
+	id := "file_stub_123"
+	f.uploaded[id] = append([]byte(nil), data...)
+	return &domain.StoredFileRef{FileID: id, Provider: "r2", Bucket: "rag-docs", ObjectKey: filename}, nil
+}
+func (f *stubFileClient) GetDownloadURL(_ context.Context, fileID string) (*domain.FileDownloadRef, error) {
+	if _, ok := f.uploaded[fileID]; !ok {
+		return nil, domain.ErrDocumentNotFound
+	}
+	return &domain.FileDownloadRef{FileID: fileID, Provider: "r2", URL: "https://r2.example/signed/" + fileID}, nil
+}
+func (f *stubFileClient) DownloadBytes(_ context.Context, fileID string, _ int64) ([]byte, string, string, error) {
+	b, ok := f.uploaded[fileID]
+	if !ok {
+		return nil, "", "", domain.ErrDocumentNotFound
+	}
+	return b, "text/markdown", "financial-plan.md", nil
+}
+
+func TestFileServiceIntegrationAndRBACOriginalDownload(t *testing.T) {
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	fc := &stubFileClient{
+		uploaded: map[string][]byte{
+			"file_fin_999": []byte("# Q1 Budget Plan\n\nConfidential finance numbers for 2026."),
+		},
+	}
+	svc := service.NewRAGService(repo, reg, 400, 50, 3, nil).WithFileClient(fc)
+	apiSrv := httpserver.New(svc, []string{"rag-key"}, nil)
+
+	// 1. Ingest directly from File Service by file_id with restricted allowed_roles
+	body, _ := json.Marshal(domain.IngestFromFileRequest{
+		FileID:        "file_fin_999",
+		Namespace:     "corp",
+		Title:         "Q1 Budget Plan",
+		CategoryPath:  "finance/budget",
+		AllowedRoles:  []string{"finance", "admin"},
+		EmbedProvider: "none",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/documents/from-file", bytes.NewReader(body))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec := httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/documents/from-file = %d: %s", rec.Code, rec.Body.String())
+	}
+	var ingestRes domain.IngestFileResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &ingestRes)
+	if ingestRes.Document == nil || ingestRes.Document.Metadata["file_id"] != "file_fin_999" {
+		t.Fatalf("expected metadata.file_id=file_fin_999, got %+v", ingestRes.Document)
+	}
+
+	// 2. Mint guest & finance scope tokens and verify RBAC on GET /api/v1/documents/{id}/original
+	mint := func(role string) string {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/scope-token", bytes.NewBufferString(`{"namespace":"corp","roles":["`+role+`"],"ttl_seconds":300}`))
+		r.Header.Set("X-API-Key", "rag-key")
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, r)
+		var out domain.ScopeTokenResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.Token
+	}
+
+	guestTok := mint("guest")
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+ingestRes.Document.ID+"/original", nil)
+	req.Header.Set("Authorization", "Bearer "+guestTok)
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("guest GET /original = %d, want 403", rec.Code)
+	}
+
+	finTok := mint("finance")
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+ingestRes.Document.ID+"/original", nil)
+	req.Header.Set("Authorization", "Bearer "+finTok)
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://r2.example/signed/file_fin_999") {
+		t.Fatalf("finance GET /original = %d: %s", rec.Code, rec.Body.String())
+	}
+}

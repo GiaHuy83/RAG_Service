@@ -457,6 +457,22 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "ingest_from_file_service",
+			"description": "Download an original file (PDF/image/Markdown) from Core Platform File Service by file_id via API Gateway, run 2-Tier OCR & chunking, and tag RBAC allowed_roles.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"file_id":       map[string]any{"type": "string", "description": "File ID returned by File Service"},
+					"namespace":     map[string]any{"type": "string"},
+					"title":         map[string]any{"type": "string"},
+					"category_path": map[string]any{"type": "string"},
+					"allowed_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ocr_mode":      map[string]any{"type": "string", "description": "auto | force_ocr | native_only"},
+				},
+				"required": []string{"file_id"},
+			},
+		},
+		{
 			"name":        "get_integration_guide",
 			"description": "Return AI_GUIDE.md for integrating with the RAG Service.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
@@ -615,6 +631,10 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 				"max_context_tokens": args.MaxContextTokens,
 			})
 		}
+	case "ingest_from_file_service":
+		var args map[string]any
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents/from-file", args)
 	case "issue_scope_token":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
