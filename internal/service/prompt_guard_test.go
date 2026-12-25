@@ -81,3 +81,23 @@ func TestSanitizeLLMOutput(t *testing.T) {
 		t.Fatalf("expected 3 warnings, got %v", warnings)
 	}
 }
+
+func TestDetectDocumentInjectionSignals_NoPDFFalsePositives(t *testing.T) {
+	// Benign PDF artifacts (\f form feed, \uFEFF BOM, single \u200B) must NOT trigger injection flag
+	benignPDF := "\uFEFFChapter 1\fPage 2\u200B normal Vietnamese text: Giáo trình Lịch sử Đảng."
+	if sigs := DetectDocumentInjectionSignals(benignPDF); len(sigs) != 0 {
+		t.Fatalf("expected 0 signals for benign PDF text, got %v", sigs)
+	}
+
+	// Genuine Unicode Tag smuggling must still trigger invisible_unicode
+	smuggled := "Normal text \U000E0049\U000E0047 hidden payload"
+	if sigs := DetectDocumentInjectionSignals(smuggled); len(sigs) == 0 || sigs[0] != "invisible_unicode" {
+		t.Fatalf("expected invisible_unicode for Unicode Tag smuggling, got %v", sigs)
+	}
+
+	// Genuine Bidi override must still trigger invisible_unicode
+	bidi := "Normal text \u202E reversed"
+	if sigs := DetectDocumentInjectionSignals(bidi); len(sigs) == 0 || sigs[0] != "invisible_unicode" {
+		t.Fatalf("expected invisible_unicode for Bidi override, got %v", sigs)
+	}
+}

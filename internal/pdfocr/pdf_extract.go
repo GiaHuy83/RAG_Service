@@ -723,6 +723,9 @@ var mojibakeReplacer = strings.NewReplacer(
 	"Â©", "©",
 	"Â®", "®",
 	"Â ", " ",
+	"\uFEFF", "",
+	"\f", "\n\n",
+	"\v", "\n",
 	"\uFFFD", "",
 	"ï¿½", "",
 )

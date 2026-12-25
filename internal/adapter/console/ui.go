@@ -607,8 +607,9 @@ const consoleHTML = `<!DOCTYPE html>
             : '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">🔒 ' + escapeHTML(roles.join(", ")) + '</span>';
           const rolesEsc = escapeHTML(roles.join(", "));
           const catEsc = escapeHTML(d.category_path || "general");
+          const secSig = (d.metadata && d.metadata.security_signals) ? d.metadata.security_signals : ((d.metadata && d.metadata.security_flag) || "");
           const secFlagBadge = (d.metadata && d.metadata.security_flag)
-            ? ' <span class="badge" style="background:rgba(239,68,68,0.18);color:#fca5a5;">⚠️ Injection flag</span>'
+            ? ' <span class="badge" title="' + escapeHTML(secSig) + '" style="background:rgba(239,68,68,0.18);color:#fca5a5;cursor:help;">⚠️ Injection flag</span>'
             : '';
           const origBtn = (d.metadata && d.metadata.file_id)
             ? '<button class="btn-secondary btn-sm" onclick="openOriginalFile(\'' + d.id + '\')">Tải file gốc</button>'

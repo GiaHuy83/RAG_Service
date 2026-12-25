@@ -171,12 +171,33 @@ func SanitizeUntrustedContext(text string) (string, bool) {
 	return strings.Join(lines, "\n"), modified
 }
 
+// hasSuspiciousInvisibleUnicode distinguishes genuine steganographic smuggling (Unicode Tag
+// characters, Bidi overrides, or dense zero-width runs) from benign PDF/Word artifacts (\f, BOM).
+func hasSuspiciousInvisibleUnicode(s string) bool {
+	zeroWidthCount := 0
+	for _, r := range s {
+		if r >= 0xE0000 && r <= 0xE007F {
+			return true
+		}
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return true
+		}
+		if (r >= 0x200B && r <= 0x200F) || (r >= 0x2060 && r <= 0x2064) {
+			zeroWidthCount++
+			if zeroWidthCount >= 8 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // DetectDocumentInjectionSignals inspects a document at ingest time for suspicious embedded directives.
 // Documents are NOT rejected (to preserve legitimate security docs), but flagged in metadata.
 func DetectDocumentInjectionSignals(content string) []string {
 	cleaned := StripInvisibleUnicode(content)
 	var signals []string
-	if len(cleaned) != len(content) {
+	if hasSuspiciousInvisibleUnicode(content) {
 		signals = append(signals, "invisible_unicode")
 	}
 	if indirectDirectiveLineRe.MatchString(cleaned) {
