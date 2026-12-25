@@ -132,7 +132,7 @@ endcmap`
 		"BT /F3 10.5 Tf 66 476 Td (Connect ) Tj /F1 10.5 Tf <0004> Tj /F3 10.5 Tf (LAN\" port. ) Tj <A9> Tj ( Verified.) Tj ET",
 	}, "\n")
 
-	page2Content := "BT /F1 11 Tf 54 700 Td <0001> Tj /F3 11 Tf 62 700 Td (ero-touch provisioning enabled.) Tj ET"
+	page2Content := "BT /F1 11 Tf 54 700 Td <0001> Tj ET\nBT /F3 11 Tf 62 700 Td (ero-touch provisioning enabled.) Tj ET"
 
 	var pdf bytes.Buffer
 	pdf.WriteString("%PDF-1.4\n")
@@ -171,7 +171,7 @@ endcmap`
 		t.Fatalf("expected merged H1 title with en-dash and 'Using Packet Tracer', got:\n%s", res.Text)
 	}
 	if !strings.Contains(res.Text, "| Device | Interface | IP Address | Subnet Mask | Default Gateway |") ||
-		!strings.Contains(res.Text, "| PC | Ethernet0 | DHCP |  | 192.168.0.1 |") {
+		!strings.Contains(res.Text, "| PC | Ethernet0 | DHCP | | 192.168.0.1 |") {
 		t.Fatalf("expected blank Subnet Mask column preserved under X-aligned table, got:\n%s", res.Text)
 	}
 	if !strings.Contains(res.Text, "### Step 1: Cable the network") {
