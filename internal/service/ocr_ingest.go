@@ -389,7 +389,7 @@ func (s *RAGService) GetOriginalFileURL(ctx context.Context, docID string, calle
 	if err != nil {
 		return nil, err
 	}
-	if !CheckDocumentAccess(doc, scope) {
+	if !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
 		return nil, domain.ErrForbiddenScope
 	}
 	fileID := ""
