@@ -3,6 +3,7 @@ package gemini
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,7 @@ func New(cfg Config, httpClient *http.Client) *Adapter {
 
 func (a *Adapter) Name() string        { return "gemini" }
 func (a *Adapter) SupportsEmbed() bool { return a.cfg.EmbedModel != "" && a.cfg.APIKey != "" }
+func (a *Adapter) SupportsOCR() bool   { return strings.TrimSpace(a.cfg.APIKey) != "" }
 
 func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.ChatResult, error) {
 	model := req.Model
@@ -155,4 +157,74 @@ func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, fmt.Errorf("%w: gemini embed returned invalid vector", domain.ErrProviderFailure)
 	}
 	return parsed.Embedding.Values, nil
+}
+
+func (a *Adapter) ExtractDocumentMarkdown(ctx context.Context, req domain.OCRRequest) (*domain.OCRResult, error) {
+	model := req.Model
+	if model == "" {
+		model = a.cfg.ChatModel
+	}
+	encoded := base64.StdEncoding.EncodeToString(req.Data)
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role": "user",
+				"parts": []map[string]any{
+					{
+						"inline_data": map[string]string{
+							"mime_type": req.MIMEType,
+							"data":      encoded,
+						},
+					},
+					{
+						"text": req.Prompt,
+					},
+				},
+			},
+		},
+		"generationConfig": map[string]any{
+			"temperature":     0.1,
+			"maxOutputTokens": 8192,
+		},
+	}
+
+	raw, _ := json.Marshal(payload)
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent?key=%s", a.cfg.BaseURL, model, a.cfg.APIKey)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := a.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: gemini ocr network error: %v", domain.ErrProviderFailure, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("%w: gemini ocr HTTP %d: %s", domain.ErrProviderFailure, resp.StatusCode, string(respBytes))
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("%w: gemini ocr decode error: %v", domain.ErrProviderFailure, err)
+	}
+	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
+		return nil, fmt.Errorf("%w: gemini ocr returned empty candidates", domain.ErrProviderFailure)
+	}
+	var sb strings.Builder
+	for _, p := range parsed.Candidates[0].Content.Parts {
+		sb.WriteString(p.Text)
+	}
+	return &domain.OCRResult{Markdown: sb.String(), Model: model}, nil
 }

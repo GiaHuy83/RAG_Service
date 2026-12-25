@@ -16,12 +16,29 @@ type ChatResult struct {
 	Model   string
 }
 
+// OCRRequest sends raw PDF or image bytes to a multimodal Vision AI provider to extract clean Markdown.
+type OCRRequest struct {
+	Filename string
+	MIMEType string
+	Data     []byte
+	Model    string
+	Prompt   string
+}
+
+// OCRResult holds the extracted Markdown and model name from Vision OCR.
+type OCRResult struct {
+	Markdown string
+	Model    string
+}
+
 // AIProvider is the Hexagonal Port implemented by Gemini, OpenAI, Claude, and OpenAI-Compatible adapters.
 type AIProvider interface {
 	Name() string
 	SupportsEmbed() bool
+	SupportsOCR() bool
 	Chat(ctx context.Context, req ChatRequest) (*ChatResult, error)
 	Embed(ctx context.Context, text string) ([]float32, error)
+	ExtractDocumentMarkdown(ctx context.Context, req OCRRequest) (*OCRResult, error)
 }
 
 // RAGRepository is the persistence & vector retrieval Port backed by Supabase PostgreSQL + pgvector

@@ -186,3 +186,47 @@ type RAGStats struct {
 	Namespaces     int64 `json:"namespaces"`
 	CategoryCount  int64 `json:"category_count"`
 }
+
+// IngestFileRequest supports uploading PDF, images (PNG/JPEG/WEBP), or text/Markdown files.
+type IngestFileRequest struct {
+	Filename      string            `json:"filename"`
+	ContentType   string            `json:"content_type,omitempty"`
+	Data          []byte            `json:"-"`
+	DataBase64    string            `json:"data_base64,omitempty"`
+	Namespace     string            `json:"namespace,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	Source        string            `json:"source,omitempty"`
+	CategoryPath  string            `json:"category_path,omitempty"`
+	CrossPaths    []string          `json:"cross_paths,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	AutoClassify  bool              `json:"auto_classify,omitempty"`
+	OCRMode       string            `json:"ocr_mode,omitempty"` // auto (default) | force_ocr | native_only
+	OCRProvider   string            `json:"ocr_provider,omitempty"`
+	ChatProvider  string            `json:"chat_provider,omitempty"`
+	EmbedProvider string            `json:"embed_provider,omitempty"`
+	ChunkSize     int               `json:"chunk_size,omitempty"`
+	ChunkOverlap  int               `json:"chunk_overlap,omitempty"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+}
+
+// FileExtractionResult is returned by POST /api/v1/documents/ocr-preview.
+type FileExtractionResult struct {
+	Filename         string `json:"filename"`
+	ContentType      string `json:"content_type"`
+	ExtractionMethod string `json:"extraction_method"` // plain_text | pdf_native_text | vision_ai_ocr
+	OCRProvider      string `json:"ocr_provider,omitempty"`
+	OCRModel         string `json:"ocr_model,omitempty"`
+	EstimatedPages   int    `json:"estimated_pages"`
+	CharCount        int    `json:"char_count"`
+	Markdown         string `json:"markdown"`
+}
+
+// IngestFileResponse is returned by POST /api/v1/documents/upload.
+type IngestFileResponse struct {
+	Document         *Document `json:"document"`
+	ExtractionMethod string    `json:"extraction_method"`
+	OCRProvider      string    `json:"ocr_provider,omitempty"`
+	OCRModel         string    `json:"ocr_model,omitempty"`
+	EstimatedPages   int       `json:"estimated_pages"`
+	ExtractedPreview string    `json:"extracted_preview"`
+}

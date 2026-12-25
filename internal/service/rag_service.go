@@ -490,7 +490,7 @@ func (s *RAGService) applyProviderConfig(rec domain.ProviderConfigRecord) {
 		s.registry.Unregister(rec.Provider)
 		return
 	}
-	httpClient := &http.Client{Timeout: 45 * time.Second}
+	httpClient := &http.Client{Timeout: 120 * time.Second}
 	switch rec.Provider {
 	case "gemini":
 		s.registry.Register(gemini.New(gemini.Config{

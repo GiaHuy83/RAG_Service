@@ -36,6 +36,8 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.Handle("POST /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleIngestDocument)))
+	s.mux.Handle("POST /api/v1/documents/upload", s.requireAPIKey(http.HandlerFunc(s.handleUploadDocument)))
+	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(http.HandlerFunc(s.handleOCRPreview)))
 	s.mux.Handle("GET /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleListDocuments)))
 	s.mux.Handle("GET /api/v1/documents/{id}/chunks", s.requireAPIKey(http.HandlerFunc(s.handleListChunks)))
 	s.mux.Handle("GET /api/v1/documents/{id}/sections", s.requireAPIKey(http.HandlerFunc(s.handleListSections)))
@@ -120,6 +122,107 @@ func (s *Server) handleIngestDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, doc)
+}
+
+func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
+	req, err := s.parseFileRequest(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_upload", err.Error())
+		return
+	}
+	res, err := s.svc.IngestFile(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleOCRPreview(w http.ResponseWriter, r *http.Request) {
+	req, err := s.parseFileRequest(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_upload", err.Error())
+		return
+	}
+	data := req.Data
+	if len(data) == 0 && strings.TrimSpace(req.DataBase64) != "" {
+		res, err := s.svc.IngestFilePreviewOnly(r.Context(), req)
+		if err != nil {
+			s.mapError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	res, err := s.svc.ExtractFileMarkdown(r.Context(), req.Filename, req.ContentType, data, req.OCRMode, req.OCRProvider)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) parseFileRequest(w http.ResponseWriter, r *http.Request) (domain.IngestFileRequest, error) {
+	const maxUploadBytes = 16 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+			return domain.IngestFileRequest{}, err
+		}
+		file, hdr, err := r.FormFile("file")
+		if err != nil {
+			return domain.IngestFileRequest{}, errors.New("missing multipart form field 'file'")
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, 15<<20+1))
+		if err != nil {
+			return domain.IngestFileRequest{}, err
+		}
+
+		var cross []string
+		if rawCross := strings.TrimSpace(r.FormValue("cross_paths")); rawCross != "" {
+			for _, p := range strings.Split(rawCross, ",") {
+				if tp := strings.TrimSpace(p); tp != "" {
+					cross = append(cross, tp)
+				}
+			}
+		}
+		chunkSize, _ := strconv.Atoi(r.FormValue("chunk_size"))
+		chunkOverlap, _ := strconv.Atoi(r.FormValue("chunk_overlap"))
+		autoClassify := strings.EqualFold(strings.TrimSpace(r.FormValue("auto_classify")), "true") ||
+			strings.TrimSpace(r.FormValue("auto_classify")) == "1"
+
+		return domain.IngestFileRequest{
+			Filename:      hdr.Filename,
+			ContentType:   hdr.Header.Get("Content-Type"),
+			Data:          data,
+			Namespace:     r.FormValue("namespace"),
+			Title:         r.FormValue("title"),
+			Source:        r.FormValue("source"),
+			CategoryPath:  r.FormValue("category_path"),
+			CrossPaths:    cross,
+			Summary:       r.FormValue("summary"),
+			AutoClassify:  autoClassify,
+			OCRMode:       r.FormValue("ocr_mode"),
+			OCRProvider:   r.FormValue("ocr_provider"),
+			ChatProvider:  r.FormValue("chat_provider"),
+			EmbedProvider: r.FormValue("embed_provider"),
+			ChunkSize:     chunkSize,
+			ChunkOverlap:  chunkOverlap,
+		}, nil
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return domain.IngestFileRequest{}, err
+	}
+	var req domain.IngestFileRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return domain.IngestFileRequest{}, errors.New("malformed JSON payload")
+	}
+	return req, nil
 }
 
 func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {

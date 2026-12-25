@@ -226,8 +226,34 @@ const consoleHTML = `<!DOCTYPE html>
         <button class="btn-secondary btn-sm" onclick="closeModal('ingest-modal')">Đóng</button>
       </div>
       <div class="form-group">
-        <label>Tải file từ máy (.md, .txt, .csv, .json) — tự điền nội dung</label>
-        <input type="file" accept=".md,.txt,.csv,.json" onchange="readFileIntoForm(event)" />
+        <label>Tải file từ máy (.pdf, .png, .jpg, .webp, .md, .txt, .csv, .json)</label>
+        <input id="in-file" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.md,.txt,.csv,.json" onchange="readFileIntoForm(event)" />
+      </div>
+      <div id="ocr-box" class="hidden" style="background:#0d1320;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:13px;">
+        <div class="row-2">
+          <div class="form-group" style="margin-bottom:8px;">
+            <label>Chế độ đọc PDF / Ảnh (2-Tier OCR)</label>
+            <select id="in-ocrmode">
+              <option value="auto">Tự động (Bóc text PDF gốc 0đ, scan/ảnh dùng Vision OCR)</option>
+              <option value="force_ocr">Bắt buộc Vision AI OCR (Chuẩn bảng &amp; # Heading)</option>
+              <option value="native_only">Chỉ bóc text PDF gốc (Không gọi AI OCR)</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:8px;">
+            <label>AI Provider cho Vision OCR</label>
+            <select id="in-ocrprov">
+              <option value="">Mặc định (Ưu tiên Gemini Flash)</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI Vision</option>
+              <option value="claude">Anthropic Claude</option>
+              <option value="openai_compat">OpenAI-Compatible</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span id="ocr-status" style="font-size:12px;color:var(--muted);">Có thể bấm xem trước OCR hoặc bấm thẳng nút Nạp bên dưới.</span>
+          <button type="button" class="btn-secondary btn-sm" id="btn-ocr-preview" onclick="previewFileOCR()">Xem trước OCR / Bóc chữ sang Markdown</button>
+        </div>
       </div>
       <div class="row-2">
         <div class="form-group"><label>Tiêu đề tài liệu</label><input id="in-title" placeholder="Chính sách đổi trả 2026" /></div>
@@ -424,7 +450,7 @@ const consoleHTML = `<!DOCTYPE html>
           <td><strong>${escapeHTML(d.title)}</strong></td>
           <td class="mono">${escapeHTML(d.namespace)}</td>
           <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
-          <td>${d.embed_provider || "FTS only"}</td>
+          <td>${d.embed_provider || "FTS only"}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
           <td style="display:flex;gap:6px">
             <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
             <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
@@ -454,39 +480,104 @@ const consoleHTML = `<!DOCTYPE html>
       } catch (e) { toast("Lỗi xóa: " + e.message); }
     }
 
-    function openIngestModal() { document.getElementById("ingest-modal").classList.remove("hidden"); }
+    function openIngestModal() {
+      document.getElementById("in-file").value = "";
+      document.getElementById("ocr-box").classList.add("hidden");
+      document.getElementById("ocr-status").textContent = "Có thể bấm xem trước OCR hoặc bấm thẳng nút Nạp bên dưới.";
+      document.getElementById("ingest-modal").classList.remove("hidden");
+    }
     function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+
+    function isBinaryOCRFile(file) {
+      if (!file) return false;
+      const n = (file.name || "").toLowerCase();
+      return n.endsWith(".pdf") || n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".webp");
+    }
 
     function readFileIntoForm(ev) {
       const file = ev.target.files[0];
       if (!file) return;
-      if (!document.getElementById("in-title").value) document.getElementById("in-title").value = file.name;
+      if (!document.getElementById("in-title").value) {
+        document.getElementById("in-title").value = file.name.replace(/\.[^.]+$/, "");
+      }
+      if (isBinaryOCRFile(file)) {
+        document.getElementById("ocr-box").classList.remove("hidden");
+        document.getElementById("in-content").value = "";
+        document.getElementById("ocr-status").textContent = "Đã chọn " + file.name + " (" + Math.max(1, Math.round(file.size/1024)) + " KB).";
+        return;
+      }
+      document.getElementById("ocr-box").classList.add("hidden");
       const reader = new FileReader();
       reader.onload = () => { document.getElementById("in-content").value = reader.result; };
       reader.readAsText(file);
     }
 
+    async function previewFileOCR() {
+      const file = document.getElementById("in-file").files[0];
+      if (!file) { toast("Chưa chọn file PDF/ảnh"); return; }
+      const btn = document.getElementById("btn-ocr-preview");
+      const st = document.getElementById("ocr-status");
+      btn.disabled = true; btn.textContent = "Đang trích xuất...";
+      st.textContent = "Đang xử lý 2-Tier OCR...";
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("ocr_mode", document.getElementById("in-ocrmode").value);
+        fd.append("ocr_provider", document.getElementById("in-ocrprov").value);
+        const res = await apiFetch("/api/v1/documents/ocr-preview", { method: "POST", body: fd });
+        document.getElementById("in-content").value = res.markdown || "";
+        st.textContent = "Xong (" + res.extraction_method + (res.ocr_provider ? " via " + res.ocr_provider : "") + " • " + res.estimated_pages + " trang • " + res.char_count + " ký tự)";
+        toast("Đã trích xuất Markdown! Bạn có thể chỉnh sửa trước khi lưu.");
+      } catch (e) {
+        st.textContent = "Lỗi: " + e.message;
+        toast("Lỗi OCR: " + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = "Xem trước OCR / Bóc chữ sang Markdown";
+      }
+    }
+
     async function submitIngest() {
       const btn = document.getElementById("btn-ingest");
-      btn.disabled = true; btn.textContent = "Đang Chunking & Embedding...";
+      btn.disabled = true; btn.textContent = "Đang xử lý OCR / Chunking & Embedding...";
       try {
-        const res = await apiFetch("/api/v1/documents", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: document.getElementById("in-title").value.trim(),
-            namespace: document.getElementById("in-ns").value.trim() || "default",
-            category_path: document.getElementById("in-cat").value.trim(),
-            cross_paths: document.getElementById("in-cross").value.split(",").map(s => s.trim()).filter(Boolean),
-            summary: document.getElementById("in-summary").value.trim(),
-            auto_classify: document.getElementById("in-autoclassify").checked,
-            chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
-            chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150,
-            content: document.getElementById("in-content").value
-          })
-        });
+        const file = document.getElementById("in-file").files[0];
+        const manualContent = document.getElementById("in-content").value.trim();
+        let res;
+        if (isBinaryOCRFile(file) && !manualContent) {
+          const fd = new FormData();
+          fd.append("file", file);
+          fd.append("title", document.getElementById("in-title").value.trim());
+          fd.append("namespace", document.getElementById("in-ns").value.trim() || "default");
+          fd.append("category_path", document.getElementById("in-cat").value.trim());
+          fd.append("cross_paths", document.getElementById("in-cross").value.trim());
+          fd.append("summary", document.getElementById("in-summary").value.trim());
+          fd.append("auto_classify", document.getElementById("in-autoclassify").checked ? "true" : "false");
+          fd.append("ocr_mode", document.getElementById("in-ocrmode").value);
+          fd.append("ocr_provider", document.getElementById("in-ocrprov").value);
+          fd.append("chunk_size", document.getElementById("in-size").value || "800");
+          fd.append("chunk_overlap", document.getElementById("in-overlap").value || "150");
+          const out = await apiFetch("/api/v1/documents/upload", { method: "POST", body: fd });
+          res = out.document;
+          toast("Upload & OCR (" + out.extraction_method + ") thành công " + res.chunk_count + " chunks!");
+        } else {
+          res = await apiFetch("/api/v1/documents", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              title: document.getElementById("in-title").value.trim(),
+              namespace: document.getElementById("in-ns").value.trim() || "default",
+              category_path: document.getElementById("in-cat").value.trim(),
+              cross_paths: document.getElementById("in-cross").value.split(",").map(s => s.trim()).filter(Boolean),
+              summary: document.getElementById("in-summary").value.trim(),
+              auto_classify: document.getElementById("in-autoclassify").checked,
+              chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,
+              chunk_overlap: parseInt(document.getElementById("in-overlap").value, 10) || 150,
+              content: document.getElementById("in-content").value
+            })
+          });
+          toast("Nạp thành công " + res.chunk_count + " chunks (" + (res.embed_provider || "FTS") + ")!");
+        }
         closeModal("ingest-modal");
-        toast("Nạp thành công " + res.chunk_count + " chunks (" + (res.embed_provider || "FTS") + ")!");
         loadDocs(); loadOverview();
       } catch (e) { toast("Lỗi nạp tài liệu: " + e.message); }
       finally { btn.disabled = false; btn.textContent = "Chunking + Embedding & Lưu vào Supabase"; }

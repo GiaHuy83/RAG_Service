@@ -1,0 +1,285 @@
+package service
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"rag-service/internal/domain"
+	"rag-service/internal/pdfocr"
+)
+
+const maxIngestFileBytes = 15 << 20 // 15 MiB
+
+const defaultOCRPrompt = `You are a precision Document-to-Markdown OCR engine.
+Extract ALL content from this document accurately into clean, structured Markdown:
+1. Preserve 100% of original text, Vietnamese diacritics, numbers, dates, prices, and codes verbatim. Do not summarize or skip sections.
+2. Convert section titles into Markdown headings (#, ##, ###) reflecting the document hierarchy.
+3. Convert every table into a valid GitHub-Flavored Markdown table (| Col 1 | Col 2 |).
+4. Preserve bulleted and numbered lists.
+5. Output ONLY the raw Markdown text without wrapping it in markdown code fences.`
+
+// ExtractFileMarkdown runs Tier-1 (plain text / pure-Go native PDF text extraction)
+// and escalates to Tier-2 (Vision AI OCR-to-Markdown) for scanned PDFs, images, or force_ocr.
+func (s *RAGService) ExtractFileMarkdown(
+	ctx context.Context,
+	filename, declaredMIME string,
+	data []byte,
+	ocrMode, ocrProvider string,
+) (*domain.FileExtractionResult, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: uploaded file is empty", domain.ErrInvalidInput)
+	}
+	if len(data) > maxIngestFileBytes {
+		return nil, fmt.Errorf("%w: file exceeds 15MB limit", domain.ErrInvalidInput)
+	}
+
+	mimeType := pdfocr.DetectMIME(filename, declaredMIME, data)
+	mode := strings.ToLower(strings.TrimSpace(ocrMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "auto" && mode != "force_ocr" && mode != "native_only" {
+		return nil, fmt.Errorf("%w: invalid ocr_mode %q (expected auto | force_ocr | native_only)", domain.ErrInvalidInput, ocrMode)
+	}
+
+	// Plain text / Markdown / CSV / JSON
+	if pdfocr.IsTextMIME(mimeType) {
+		md := strings.TrimSpace(string(data))
+		if md == "" {
+			return nil, fmt.Errorf("%w: text file has no readable content", domain.ErrInvalidInput)
+		}
+		return &domain.FileExtractionResult{
+			Filename:         filename,
+			ContentType:      mimeType,
+			ExtractionMethod: "plain_text",
+			EstimatedPages:   1,
+			CharCount:        utf8.RuneCountInString(md),
+			Markdown:         md,
+		}, nil
+	}
+
+	// Image files (PNG, JPEG, WEBP) require Vision AI OCR
+	if pdfocr.IsImageMIME(mimeType) {
+		if mode == "native_only" {
+			return nil, fmt.Errorf("%w: image files require Vision OCR (use ocr_mode='auto' or 'force_ocr')", domain.ErrInvalidInput)
+		}
+		return s.runVisionOCR(ctx, filename, mimeType, data, 1, ocrProvider)
+	}
+
+	if mimeType != "application/pdf" {
+		return nil, fmt.Errorf("%w: unsupported file type %q (supported: PDF, PNG, JPEG, WEBP, MD, TXT, CSV, JSON)", domain.ErrInvalidInput, mimeType)
+	}
+
+	// PDF Tier-1: Pure-Go Native Text Extraction
+	var nativeRes *pdfocr.PDFExtractResult
+	var nativeErr error
+	if mode != "force_ocr" {
+		nativeRes, nativeErr = pdfocr.ExtractPDFText(data)
+	}
+
+	if mode == "native_only" {
+		if nativeErr != nil || nativeRes == nil || strings.TrimSpace(nativeRes.Text) == "" {
+			return nil, fmt.Errorf("%w: PDF contains no selectable text (scanned PDF? Use ocr_mode='auto' or 'force_ocr')", domain.ErrInvalidInput)
+		}
+		return &domain.FileExtractionResult{
+			Filename:         filename,
+			ContentType:      mimeType,
+			ExtractionMethod: "pdf_native_text",
+			EstimatedPages:   nativeRes.Pages,
+			CharCount:        utf8.RuneCountInString(nativeRes.Text),
+			Markdown:         nativeRes.Text,
+		}, nil
+	}
+
+	if mode == "auto" && nativeErr == nil && nativeRes != nil && !nativeRes.NeedsOCR && strings.TrimSpace(nativeRes.Text) != "" {
+		return &domain.FileExtractionResult{
+			Filename:         filename,
+			ContentType:      mimeType,
+			ExtractionMethod: "pdf_native_text",
+			EstimatedPages:   nativeRes.Pages,
+			CharCount:        utf8.RuneCountInString(nativeRes.Text),
+			Markdown:         nativeRes.Text,
+		}, nil
+	}
+
+	// PDF Tier-2: Escalate to Vision AI OCR
+	estPages := 1
+	if nativeRes != nil && nativeRes.Pages > 0 {
+		estPages = nativeRes.Pages
+	}
+	ocrRes, err := s.runVisionOCR(ctx, filename, mimeType, data, estPages, ocrProvider)
+	if err != nil {
+		// In auto mode, if no Vision AI key is configured yet, gracefully salvage any partial native text
+		if mode == "auto" && nativeRes != nil && strings.TrimSpace(nativeRes.Text) != "" {
+			s.logger.Warn("vision OCR unavailable, falling back to partial native PDF text", "err", err)
+			return &domain.FileExtractionResult{
+				Filename:         filename,
+				ContentType:      mimeType,
+				ExtractionMethod: "pdf_native_text",
+				EstimatedPages:   nativeRes.Pages,
+				CharCount:        utf8.RuneCountInString(nativeRes.Text),
+				Markdown:         nativeRes.Text,
+			}, nil
+		}
+		return nil, err
+	}
+	return ocrRes, nil
+}
+
+func (s *RAGService) runVisionOCR(
+	ctx context.Context,
+	filename, mimeType string,
+	data []byte,
+	estPages int,
+	ocrProvider string,
+) (*domain.FileExtractionResult, error) {
+	prov, err := s.registry.GetOCR(ocrProvider)
+	if err != nil {
+		return nil, err
+	}
+	res, err := prov.ExtractDocumentMarkdown(ctx, domain.OCRRequest{
+		Filename: filename,
+		MIMEType: mimeType,
+		Data:     data,
+		Prompt:   defaultOCRPrompt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	md := stripOuterMarkdownFence(res.Markdown)
+	if strings.TrimSpace(md) == "" {
+		return nil, fmt.Errorf("%w: vision OCR returned empty text", domain.ErrProviderFailure)
+	}
+	return &domain.FileExtractionResult{
+		Filename:         filename,
+		ContentType:      mimeType,
+		ExtractionMethod: "vision_ai_ocr",
+		OCRProvider:      prov.Name(),
+		OCRModel:         res.Model,
+		EstimatedPages:   estPages,
+		CharCount:        utf8.RuneCountInString(md),
+		Markdown:         md,
+	}, nil
+}
+
+// IngestFilePreviewOnly decodes base64 (if provided) and extracts Markdown without persisting to DB.
+func (s *RAGService) IngestFilePreviewOnly(ctx context.Context, req domain.IngestFileRequest) (*domain.FileExtractionResult, error) {
+	data := req.Data
+	if len(data) == 0 && strings.TrimSpace(req.DataBase64) != "" {
+		b64 := strings.TrimSpace(req.DataBase64)
+		if idx := strings.Index(b64, ";base64,"); idx >= 0 {
+			b64 = b64[idx+len(";base64,"):]
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid data_base64 payload: %v", domain.ErrInvalidInput, err)
+		}
+		data = decoded
+	}
+	return s.ExtractFileMarkdown(ctx, req.Filename, req.ContentType, data, req.OCRMode, req.OCRProvider)
+}
+
+// IngestFile extracts Markdown from PDF/Image/Text (using 2-tier OCR) and runs the full
+// chunking, Tree-TOC classification, embedding, and persistence pipeline.
+func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileRequest) (*domain.IngestFileResponse, error) {
+	data := req.Data
+	if len(data) == 0 && strings.TrimSpace(req.DataBase64) != "" {
+		b64 := strings.TrimSpace(req.DataBase64)
+		if idx := strings.Index(b64, ";base64,"); idx >= 0 {
+			b64 = b64[idx+len(";base64,"):]
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid data_base64 payload: %v", domain.ErrInvalidInput, err)
+		}
+		data = decoded
+	}
+
+	extRes, err := s.ExtractFileMarkdown(ctx, req.Filename, req.ContentType, data, req.OCRMode, req.OCRProvider)
+	if err != nil {
+		return nil, err
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		base := strings.TrimSpace(filepath.Base(req.Filename))
+		ext := filepath.Ext(base)
+		title = strings.TrimSuffix(base, ext)
+		if title == "" {
+			title = "Uploaded Document"
+		}
+	}
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "file_upload"
+	}
+
+	meta := make(map[string]string, len(req.Metadata)+4)
+	for k, v := range req.Metadata {
+		meta[k] = v
+	}
+	if req.Filename != "" {
+		meta["original_filename"] = req.Filename
+	}
+	meta["extraction_method"] = extRes.ExtractionMethod
+	meta["estimated_pages"] = strconv.Itoa(extRes.EstimatedPages)
+	if extRes.OCRProvider != "" {
+		meta["ocr_provider"] = extRes.OCRProvider
+	}
+
+	doc, err := s.IngestDocument(ctx, domain.IngestDocumentRequest{
+		Namespace:     req.Namespace,
+		Title:         title,
+		Source:        source,
+		ContentType:   "text/markdown",
+		Content:       extRes.Markdown,
+		ChunkSize:     req.ChunkSize,
+		ChunkOverlap:  req.ChunkOverlap,
+		EmbedProvider: req.EmbedProvider,
+		CategoryPath:  req.CategoryPath,
+		CrossPaths:    req.CrossPaths,
+		Summary:       req.Summary,
+		AutoClassify:  req.AutoClassify,
+		ChatProvider:  req.ChatProvider,
+		Metadata:      meta,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	previewRunes := []rune(extRes.Markdown)
+	preview := extRes.Markdown
+	if len(previewRunes) > 600 {
+		preview = string(previewRunes[:600]) + "..."
+	}
+
+	return &domain.IngestFileResponse{
+		Document:         doc,
+		ExtractionMethod: extRes.ExtractionMethod,
+		OCRProvider:      extRes.OCRProvider,
+		OCRModel:         extRes.OCRModel,
+		EstimatedPages:   extRes.EstimatedPages,
+		ExtractedPreview: preview,
+	}, nil
+}
+
+func stripOuterMarkdownFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+		rest := trimmed[nl+1:]
+		if strings.HasSuffix(strings.TrimSpace(rest), "```") {
+			rest = strings.TrimSpace(rest)
+			rest = strings.TrimSuffix(rest, "```")
+			return strings.TrimSpace(rest)
+		}
+	}
+	return trimmed
+}

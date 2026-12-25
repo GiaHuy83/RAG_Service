@@ -13,6 +13,8 @@ Standalone, stateless **Multi-AI RAG Microservice** in Go 1.22 backed by **Supab
 
 ## 2. REST API (Auth: `X-API-Key`)
 - `POST /api/v1/documents` — Ingest document (supports `category_path`, `cross_paths`, `summary`, `auto_classify`)
+- `POST /api/v1/documents/upload` — Upload PDF / Image (`png`, `jpeg`, `webp`) / Text via `multipart/form-data` or JSON `data_base64` with 2-tier OCR (`ocr_mode`: `auto|force_ocr|native_only`)
+- `POST /api/v1/documents/ocr-preview` — Extract Markdown from PDF/Image without saving
 - `GET /api/v1/documents` — List documents (`?namespace=...&search=...`)
 - `GET /api/v1/documents/{id}/chunks` — Inspect generated chunks
 - `GET /api/v1/documents/{id}/sections` — Read clean de-overlapped logical `# Heading` sections (`?heading=...`)

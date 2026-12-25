@@ -1,6 +1,8 @@
 package service_test
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -245,5 +247,121 @@ func TestRAGService_TreeIndexHierarchyCrossRefAndScale(t *testing.T) {
 	}
 	if !strings.Contains(qResp.Answer, "24 giờ") {
 		t.Fatalf("unexpected answer: %s", qResp.Answer)
+	}
+}
+
+func makeTestPDFBytes(streamText string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+	buf.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n")
+	if streamText != "" {
+		var zbuf bytes.Buffer
+		zw := zlib.NewWriter(&zbuf)
+		_, _ = zw.Write([]byte(streamText))
+		_ = zw.Close()
+		payload := zbuf.Bytes()
+		buf.WriteString(fmt.Sprintf("4 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n", len(payload)))
+		buf.Write(payload)
+		buf.WriteString("\nendstream\nendobj\n")
+	}
+	buf.WriteString("%%EOF\n")
+	return buf.Bytes()
+}
+
+func TestRAGService_PDFNativeAndVisionOCRPipeline(t *testing.T) {
+	visionCalls := 0
+	lastMIME := ""
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			var body struct {
+				Contents []struct {
+					Parts []struct {
+						Text       string `json:"text"`
+						InlineData *struct {
+							MIMEType string `json:"mime_type"`
+							Data     string `json:"data"`
+						} `json:"inline_data"`
+					} `json:"parts"`
+				} `json:"contents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Contents) > 0 && len(body.Contents[0].Parts) > 0 && body.Contents[0].Parts[0].InlineData != nil {
+				visionCalls++
+				lastMIME = body.Contents[0].Parts[0].InlineData.MIMEType
+				md := "# Bảng Giá Giao Hàng\n\n| Khu vực | Phí |\n|---|---|\n| Nội thành | 25.000đ |\n\n# Thời gian\nGiao trong ngày."
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]string{{"text": md}}}}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{"content": map[string]any{"parts": []map[string]string{{"text": `{"selected_docs":[]}`}}}}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer geminiSrv.Close()
+
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	reg.Register(gemini.New(gemini.Config{
+		BaseURL:   geminiSrv.URL,
+		APIKey:    "test-gemini-key",
+		ChatModel: "gemini-2.5-flash",
+	}, geminiSrv.Client()), true, false)
+
+	svc := service.NewRAGService(repo, reg, 800, 150, 3, nil)
+	ctx := context.Background()
+
+	// 1. Native text PDF in ocr_mode=auto -> MUST NOT call Vision AI (0 token OCR!)
+	nativePDF := makeTestPDFBytes(`BT (DIEU 1: QUY DINH CHUNG) Tj 0 -20 Td (Tai lieu nay co day du van ban goc de he thong Go boc chu truc tiep ma khong can goi Vision AI OCR, tiet kiem 100% chi phi token va thoi gian xu ly cho nguoi dung.) Tj ET`)
+	nativeResp, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:      "native-policy.pdf",
+		Data:          nativePDF,
+		Namespace:     "docs",
+		CategoryPath:  "policies/general",
+		EmbedProvider: "none",
+		OCRMode:       "auto",
+	})
+	if err != nil {
+		t.Fatalf("native PDF IngestFile failed: %v", err)
+	}
+	if nativeResp.ExtractionMethod != "pdf_native_text" || visionCalls != 0 {
+		t.Fatalf("expected pdf_native_text with 0 vision calls, got method=%s calls=%d", nativeResp.ExtractionMethod, visionCalls)
+	}
+
+	// 2. Scanned PDF (no text stream) in ocr_mode=auto -> MUST escalate to Vision AI OCR
+	scannedPDF := makeTestPDFBytes("")
+	scanResp, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:      "scanned-pricing.pdf",
+		Data:          scannedPDF,
+		Namespace:     "docs",
+		CategoryPath:  "commerce/shipping",
+		EmbedProvider: "none",
+		OCRMode:       "auto",
+	})
+	if err != nil {
+		t.Fatalf("scanned PDF IngestFile failed: %v", err)
+	}
+	if scanResp.ExtractionMethod != "vision_ai_ocr" || visionCalls != 1 || lastMIME != "application/pdf" {
+		t.Fatalf("expected vision_ai_ocr on application/pdf, got method=%s calls=%d mime=%s", scanResp.ExtractionMethod, visionCalls, lastMIME)
+	}
+
+	// 3. PNG Image upload -> MUST call Vision AI OCR with image/png
+	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00}
+	imgResp, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:      "receipt.png",
+		Data:          pngBytes,
+		Namespace:     "docs",
+		CategoryPath:  "commerce/orders",
+		EmbedProvider: "none",
+	})
+	if err != nil {
+		t.Fatalf("PNG IngestFile failed: %v", err)
+	}
+	if imgResp.ExtractionMethod != "vision_ai_ocr" || visionCalls != 2 || lastMIME != "image/png" {
+		t.Fatalf("expected vision_ai_ocr on image/png, got method=%s calls=%d mime=%s", imgResp.ExtractionMethod, visionCalls, lastMIME)
 	}
 }

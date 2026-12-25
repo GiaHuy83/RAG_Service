@@ -247,6 +247,40 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "ingest_file_ocr",
+			"description": "Ingest a PDF, PNG, JPEG, WEBP, or text file (base64) using 2-tier extraction (pure-Go native PDF text + Vision AI OCR-to-Markdown), then chunk, classify into Tree TOC, and store.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename":       map[string]any{"type": "string"},
+					"data_base64":    map[string]any{"type": "string"},
+					"title":          map[string]any{"type": "string"},
+					"namespace":      map[string]any{"type": "string"},
+					"category_path":  map[string]any{"type": "string"},
+					"cross_paths":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"auto_classify":  map[string]any{"type": "boolean"},
+					"ocr_mode":       map[string]any{"type": "string", "description": "auto | force_ocr | native_only"},
+					"ocr_provider":   map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
+					"embed_provider": map[string]any{"type": "string"},
+				},
+				"required": []string{"filename", "data_base64"},
+			},
+		},
+		{
+			"name":        "ocr_preview_file",
+			"description": "Extract clean Markdown from a PDF or image (base64) using 2-tier OCR without saving to the database.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename":     map[string]any{"type": "string"},
+					"data_base64":  map[string]any{"type": "string"},
+					"ocr_mode":     map[string]any{"type": "string", "description": "auto | force_ocr | native_only"},
+					"ocr_provider": map[string]any{"type": "string"},
+				},
+				"required": []string{"filename", "data_base64"},
+			},
+		},
+		{
 			"name":        "browse_knowledge_toc",
 			"description": "Entry-point Hierarchical Table of Contents (Tree TOC) browser. Start with empty path '' to see top branches, then drill down to specific category paths (O(log N) navigation for 10,000+ docs).",
 			"inputSchema": map[string]any{
@@ -403,6 +437,14 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
 		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents", args)
+	case "ingest_file_ocr":
+		var args map[string]any
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents/upload", args)
+	case "ocr_preview_file":
+		var args map[string]any
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents/ocr-preview", args)
 	case "list_documents":
 		var args struct{ Namespace string `json:"namespace"` }
 		_ = json.Unmarshal(params.Arguments, &args)

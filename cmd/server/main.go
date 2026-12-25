@@ -82,7 +82,7 @@ func main() {
 
 	// 2. Register Env-Configured AI Providers
 	registry := ai.NewRegistry()
-	httpClient := &http.Client{Timeout: 45 * time.Second}
+	httpClient := &http.Client{Timeout: 120 * time.Second}
 
 	if cfg.Gemini.Enabled {
 		registry.Register(gemini.New(gemini.Config{
@@ -143,8 +143,8 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           apiServer,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		ReadTimeout:       150 * time.Second,
+		WriteTimeout:      150 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

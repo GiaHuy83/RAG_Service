@@ -111,3 +111,29 @@ func (r *Registry) Defaults() (chat string, embed string) {
 	defer r.mu.RUnlock()
 	return r.defaultChat, r.defaultEmbed
 }
+
+// GetOCR resolves an OCR-capable multimodal provider.
+// When name is empty, it prefers gemini (native PDF+image support), then defaultChat, then any OCR-capable provider.
+func (r *Registry) GetOCR(name string) (domain.AIProvider, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key != "" {
+		if p, ok := r.providers[key]; ok && p.SupportsOCR() {
+			return p, nil
+		}
+		return nil, fmt.Errorf("%w: %q is not configured for Vision OCR", domain.ErrProviderNotFound, name)
+	}
+	if p, ok := r.providers["gemini"]; ok && p.SupportsOCR() {
+		return p, nil
+	}
+	if p, ok := r.providers[r.defaultChat]; ok && p.SupportsOCR() {
+		return p, nil
+	}
+	for _, p := range r.providers {
+		if p.SupportsOCR() {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: no AI provider configured for Vision OCR (configure Gemini, OpenAI, or Claude key in /console)", domain.ErrProviderNotFound)
+}

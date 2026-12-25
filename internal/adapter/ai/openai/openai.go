@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,7 @@ func New(cfg Config, httpClient *http.Client) *Adapter {
 
 func (a *Adapter) Name() string        { return a.cfg.ProviderName }
 func (a *Adapter) SupportsEmbed() bool { return strings.TrimSpace(a.cfg.EmbedModel) != "" && a.cfg.APIKey != "" }
+func (a *Adapter) SupportsOCR() bool   { return strings.TrimSpace(a.cfg.APIKey) != "" }
 
 func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.ChatResult, error) {
 	model := req.Model
@@ -140,4 +142,78 @@ func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, fmt.Errorf("%w: %s embed returned empty vector", domain.ErrProviderFailure, a.cfg.ProviderName)
 	}
 	return parsed.Data[0].Embedding, nil
+}
+
+func (a *Adapter) ExtractDocumentMarkdown(ctx context.Context, req domain.OCRRequest) (*domain.OCRResult, error) {
+	model := req.Model
+	if model == "" {
+		model = a.cfg.ChatModel
+	}
+	encoded := base64.StdEncoding.EncodeToString(req.Data)
+	var mediaPart map[string]any
+	if strings.EqualFold(req.MIMEType, "application/pdf") {
+		fname := strings.TrimSpace(req.Filename)
+		if fname == "" {
+			fname = "document.pdf"
+		}
+		mediaPart = map[string]any{
+			"type": "file",
+			"file": map[string]string{
+				"filename":  fname,
+				"file_data": "data:application/pdf;base64," + encoded,
+			},
+		}
+	} else {
+		mediaPart = map[string]any{
+			"type": "image_url",
+			"image_url": map[string]string{
+				"url": "data:" + req.MIMEType + ";base64," + encoded,
+			},
+		}
+	}
+
+	payload := map[string]any{
+		"model":       model,
+		"temperature": 0.1,
+		"messages": []map[string]any{
+			{
+				"role": "user",
+				"content": []any{
+					mediaPart,
+					map[string]any{"type": "text", "text": req.Prompt},
+				},
+			},
+		},
+	}
+
+	raw, _ := json.Marshal(payload)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+
+	resp, err := a.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s ocr error: %v", domain.ErrProviderFailure, a.cfg.ProviderName, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("%w: %s ocr HTTP %d: %s", domain.ErrProviderFailure, a.cfg.ProviderName, resp.StatusCode, string(respBytes))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return nil, fmt.Errorf("%w: %s ocr returned empty choices", domain.ErrProviderFailure, a.cfg.ProviderName)
+	}
+	return &domain.OCRResult{Markdown: parsed.Choices[0].Message.Content, Model: model}, nil
 }

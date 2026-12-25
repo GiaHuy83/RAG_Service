@@ -3,7 +3,9 @@ package httpserver_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -129,5 +131,40 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	apiSrv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Caddy") {
 		t.Fatalf("MCP read_document_sections = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Test multipart/form-data upload + OCR preview + MCP ocr_preview_file (text/native PDF, no live key)
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, _ := mw.CreateFormFile("file", "guide.md")
+	_, _ = fw.Write([]byte("# Hướng dẫn Upload\nHỗ trợ PDF và ảnh qua 2-Tier OCR."))
+	_ = mw.WriteField("namespace", "default")
+	_ = mw.WriteField("category_path", "guides/upload")
+	_ = mw.WriteField("embed_provider", "none")
+	_ = mw.Close()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/documents/upload", &mpBuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), "plain_text") {
+		t.Fatalf("POST /api/v1/documents/upload = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Test JSON base64 OCR preview via MCP
+	b64 := base64.StdEncoding.EncodeToString([]byte("# Preview\nNội dung kiểm tra OCR preview."))
+	ocrCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "ocr_preview_file", "arguments": map[string]any{"filename": "note.md", "data_base64": b64}},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(ocrCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "plain_text") {
+		t.Fatalf("MCP ocr_preview_file = %d: %s", rec.Code, rec.Body.String())
 	}
 }
