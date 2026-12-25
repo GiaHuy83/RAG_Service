@@ -223,41 +223,6 @@ func (s *Store) SaveDocumentWithChunks(ctx context.Context, doc *domain.Document
 	return tx.Commit()
 }
 
-func (s *Store) UpdateDocumentPermissions(ctx context.Context, id string, allowedRoles []string, categoryPath *string) (*domain.Document, error) {
-	rolesJSON := marshalStringSliceOrDefault(allowedRoles, []string{"*"})
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var res sql.Result
-	if categoryPath != nil && strings.TrimSpace(*categoryPath) != "" {
-		res, err = tx.ExecContext(ctx,
-			fmt.Sprintf(`UPDATE %s SET allowed_roles = $2, category_path = $3, updated_at = NOW() WHERE id = $1`, s.tbl("documents")),
-			id, rolesJSON, strings.TrimSpace(*categoryPath),
-		)
-	} else {
-		res, err = tx.ExecContext(ctx,
-			fmt.Sprintf(`UPDATE %s SET allowed_roles = $2, updated_at = NOW() WHERE id = $1`, s.tbl("documents")),
-			id, rolesJSON,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, domain.ErrDocumentNotFound
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET allowed_roles = $2 WHERE document_id = $1`, s.tbl("chunks")), id, rolesJSON); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.GetDocument(ctx, id)
-}
-
 func (s *Store) UpsertDocumentWithChunks(ctx context.Context, doc *domain.Document, chunks []domain.Chunk) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
