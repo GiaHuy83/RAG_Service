@@ -169,7 +169,7 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	}
 
 	// 7. Test POST /api/v1/documents/sync + RBAC Signed Scope Token enforcement (403 on restricted doc)
-	syncBody := `{"namespace":"app","allowed_roles":["admin"],"files":[{"path":"cmd/main.go","content":"package main\nfunc StartServer() {}\n"}]}`
+	syncBody := `{"namespace":"app","embed_provider":"none","allowed_roles":["admin"],"files":[{"path":"cmd/main.go","content":"package main\nfunc StartServer() {}\n"}]}`
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/documents/sync", bytes.NewBufferString(syncBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", "rag-key")

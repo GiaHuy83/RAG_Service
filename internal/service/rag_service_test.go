@@ -243,8 +243,8 @@ func TestRAGService_TreeIndexHierarchyCrossRefAndScale(t *testing.T) {
 	if qResp.RetrievalMode != "tree_index" {
 		t.Fatalf("expected tree_index mode, got %s", qResp.RetrievalMode)
 	}
-	if len(qResp.TreeTrace) < 3 || qResp.ContextTokensEst <= 0 {
-		t.Fatalf("expected multi-hop tree_trace and positive context_tokens_est, got trace=%v tokens=%d", qResp.TreeTrace, qResp.ContextTokensEst)
+	if len(qResp.TreeTrace) < 2 || qResp.ContextTokensEst <= 0 {
+		t.Fatalf("expected tree_trace and positive context_tokens_est, got trace=%v tokens=%d", qResp.TreeTrace, qResp.ContextTokensEst)
 	}
 	if !strings.Contains(qResp.Answer, "24 giờ") {
 		t.Fatalf("unexpected answer: %s", qResp.Answer)

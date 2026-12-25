@@ -31,12 +31,13 @@ func (s *RAGService) SyncCodeFiles(ctx context.Context, req domain.SyncCodeFiles
 	activeSources := make(map[string]struct{}, len(req.Files))
 	for _, f := range req.Files {
 		cleanSource := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"), "/")
-		if cleanSource == "" || strings.TrimSpace(f.Content) == "" {
+		trimmedContent := strings.TrimSpace(f.Content)
+		if cleanSource == "" || trimmedContent == "" {
 			continue
 		}
 		activeSources[cleanSource] = struct{}{}
 
-		sum := sha256.Sum256([]byte(f.Content))
+		sum := sha256.Sum256([]byte(trimmedContent))
 		newHash := hex.EncodeToString(sum[:])
 
 		existing, err := s.repo.GetDocumentBySource(ctx, ns, cleanSource)
