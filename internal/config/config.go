@@ -37,6 +37,11 @@ type Config struct {
 	LayaBaseURL            string
 	LayaAPIKey             string
 
+	// Core Platform File Service integration (strictly via Single API Gateway)
+	APIGatewayBaseURL     string
+	FileServicePathPrefix string
+	FileServiceAPIKey     string
+
 	Gemini       ProviderEnv
 	OpenAI       ProviderEnv
 	Claude       ProviderEnv
@@ -72,9 +77,12 @@ func Load() (*Config, error) {
 		WebSearchProvider:   getEnv("WEB_SEARCH_PROVIDER", "auto"),
 		TavilyAPIKey:        os.Getenv("TAVILY_API_KEY"),
 		BraveSearchAPIKey:   os.Getenv("BRAVE_SEARCH_API_KEY"),
-		ClassifierProvider:  os.Getenv("CLASSIFIER_PROVIDER"),
-		LayaBaseURL:         os.Getenv("LAYA_BASE_URL"),
-		LayaAPIKey:          os.Getenv("LAYA_API_KEY"),
+		ClassifierProvider:    os.Getenv("CLASSIFIER_PROVIDER"),
+		LayaBaseURL:           os.Getenv("LAYA_BASE_URL"),
+		LayaAPIKey:            os.Getenv("LAYA_API_KEY"),
+		APIGatewayBaseURL:     strings.TrimRight(os.Getenv("API_GATEWAY_BASE_URL"), "/"),
+		FileServicePathPrefix: getEnv("FILE_SERVICE_PATH_PREFIX", "/api/files"),
+		FileServiceAPIKey:     os.Getenv("FILE_SERVICE_API_KEY"),
 
 		Gemini: ProviderEnv{
 			Enabled:    getEnvBool("GEMINI_ENABLED", false),

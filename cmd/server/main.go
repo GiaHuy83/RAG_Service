@@ -20,6 +20,7 @@ import (
 	"rag-service/internal/adapter/ai/openai"
 	"rag-service/internal/adapter/classifier/laya"
 	"rag-service/internal/adapter/console"
+	"rag-service/internal/adapter/filesvc"
 	httpserver "rag-service/internal/adapter/http"
 	"rag-service/internal/adapter/mcp"
 	"rag-service/internal/adapter/storage/memory"
@@ -136,6 +137,10 @@ func main() {
 
 	if strings.EqualFold(strings.TrimSpace(cfg.ClassifierProvider), "laya") && strings.TrimSpace(cfg.LayaBaseURL) != "" {
 		ragSvc.WithClassifier(laya.New(cfg.LayaBaseURL, cfg.LayaAPIKey, nil))
+	}
+	if fc := filesvc.New(cfg.APIGatewayBaseURL, cfg.FileServicePathPrefix, cfg.FileServiceAPIKey, nil); fc.Enabled() {
+		ragSvc.WithFileClient(fc)
+		logger.Info("file-service integration enabled via API Gateway", "gateway", cfg.APIGatewayBaseURL)
 	}
 
 	loadCtx, loadCancel := context.WithTimeout(context.Background(), 10*time.Second)

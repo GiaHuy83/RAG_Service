@@ -23,6 +23,15 @@ func resolveConfigKey() []byte {
 			return sum[:]
 		}
 	}
+	// Fallback to the first key in API_KEYS so provider secrets are never persisted in plaintext
+	if rawKeys := strings.TrimSpace(os.Getenv("API_KEYS")); rawKeys != "" {
+		for _, part := range strings.Split(rawKeys, ",") {
+			if k := strings.TrimSpace(part); k != "" {
+				sum := sha256.Sum256([]byte("cfg-aes256gcm:" + k))
+				return sum[:]
+			}
+		}
+	}
 	return nil
 }
 

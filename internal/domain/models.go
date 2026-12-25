@@ -310,6 +310,7 @@ type IngestFileRequest struct {
 	AutoClassify   bool              `json:"auto_classify,omitempty"`
 	UpsertBySource bool              `json:"upsert_by_source,omitempty"`
 	AllowedRoles   []string          `json:"allowed_roles,omitempty"`
+	StoreOriginal  *bool             `json:"store_original,omitempty"`
 	OCRMode        string            `json:"ocr_mode,omitempty"` // auto (default) | force_ocr | native_only
 	OCRProvider   string            `json:"ocr_provider,omitempty"`
 	ChatProvider  string            `json:"chat_provider,omitempty"`
@@ -339,4 +340,43 @@ type IngestFileResponse struct {
 	OCRModel         string    `json:"ocr_model,omitempty"`
 	EstimatedPages   int       `json:"estimated_pages"`
 	ExtractedPreview string    `json:"extracted_preview"`
+}
+
+// StoredFileRef references an original file stored in the Core Platform File Service.
+type StoredFileRef struct {
+	FileID    string `json:"file_id"`
+	Provider  string `json:"provider,omitempty"`
+	Bucket    string `json:"bucket,omitempty"`
+	ObjectKey string `json:"object_key,omitempty"`
+}
+
+// FileDownloadRef is a short-lived presigned download URL returned by File Service.
+type FileDownloadRef struct {
+	FileID    string     `json:"file_id"`
+	Provider  string     `json:"provider,omitempty"`
+	URL       string     `json:"url"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// IngestFromFileRequest ingests a document already uploaded to File Service by its file_id.
+type IngestFromFileRequest struct {
+	FileID         string            `json:"file_id"`
+	Filename       string            `json:"filename,omitempty"`
+	ContentType    string            `json:"content_type,omitempty"`
+	Namespace      string            `json:"namespace,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	Source         string            `json:"source,omitempty"`
+	CategoryPath   string            `json:"category_path,omitempty"`
+	CrossPaths     []string          `json:"cross_paths,omitempty"`
+	Summary        string            `json:"summary,omitempty"`
+	AutoClassify   bool              `json:"auto_classify,omitempty"`
+	UpsertBySource bool              `json:"upsert_by_source,omitempty"`
+	AllowedRoles   []string          `json:"allowed_roles,omitempty"`
+	OCRMode        string            `json:"ocr_mode,omitempty"`
+	OCRProvider    string            `json:"ocr_provider,omitempty"`
+	ChatProvider   string            `json:"chat_provider,omitempty"`
+	EmbedProvider  string            `json:"embed_provider,omitempty"`
+	ChunkSize      int               `json:"chunk_size,omitempty"`
+	ChunkOverlap   int               `json:"chunk_overlap,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
 }

@@ -96,3 +96,11 @@ type DecisionClassifier interface {
 	Name() string
 	SelectDocuments(ctx context.Context, query string, entries []DocumentIndexEntry, topK int) ([]string, float64, error)
 }
+
+// FileStorageClient connects to the Core Platform File Service exclusively via API_GATEWAY_BASE_URL.
+type FileStorageClient interface {
+	Enabled() bool
+	Upload(ctx context.Context, filename, mimeType, tenantID string, data []byte) (*StoredFileRef, error)
+	GetDownloadURL(ctx context.Context, fileID string) (*FileDownloadRef, error)
+	DownloadBytes(ctx context.Context, fileID string, maxBytes int64) ([]byte, string, string, error)
+}

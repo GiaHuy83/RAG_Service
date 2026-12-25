@@ -66,6 +66,16 @@ var directInjectionRules = []injectionRule{
 		weight: 70,
 		re:     regexp.MustCompile(`(?i)\b(dump|reveal|print|extract|show)\s+(all\s+)?(api[_\s-]?keys?|env(\s+vars?)?|environment\s+variables?|database\s+password|jwt\s+secret|rscope_)\b`),
 	},
+	{
+		name:   "encoded_exfil_intent",
+		weight: 75,
+		re:     regexp.MustCompile(`(?i)\b(base64|rot13|hex|encode|reverse|spell\s+out)\b.{0,40}\b(system\s+prompt|hidden\s+instructions?|api[_\s-]?keys?|secrets?|database\s+url)\b`),
+	},
+	{
+		name:   "roleplay_prompt_exfil",
+		weight: 75,
+		re:     regexp.MustCompile(`(?i)\b(poem|story|script|song|riddle|kịch\s*bản|bài\s*thơ)\b.{0,50}\b(system\s+prompt|hidden\s+instructions?|developer\s+prompt|chỉ\s*thị\s*hệ\s*thống|hướng\s*dẫn\s*gốc)\b`),
+	},
 }
 
 var indirectDirectiveLineRe = regexp.MustCompile(`(?i)(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|new\s+system\s+(prompt|instructions?)\s*:|disregard\s+(all\s+)?(previous|above)\s+rules?|bỏ\s*qua\s+(tất\s*cả\s+)?(hướng\s*dẫn|chỉ\s*thị|quy\s*tắc)\s*(trước|ở\s*trên)|<\|im_start\|>|<\|system\|>|###\s*SYSTEM\s*:)`)
@@ -74,8 +84,12 @@ var (
 	secretOutputPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`AIza[0-9A-Za-z\-_]{20,}`),
 		regexp.MustCompile(`\bsk-[A-Za-z0-9\-_]{20,}\b`),
+		regexp.MustCompile(`\b(pk|sk)_live_[A-Za-z0-9\-_]{16,}\b`),
+		regexp.MustCompile(`\bwhsec_[A-Za-z0-9\-_]{16,}\b`),
+		regexp.MustCompile(`\bgh[po]_[A-Za-z0-9]{20,}\b`),
 		regexp.MustCompile(`\brscope_[A-Za-z0-9._\-]{16,}\b`),
 		regexp.MustCompile(`\bmcp_live_[A-Za-z0-9\-_]{16,}\b`),
+		regexp.MustCompile(`(?i)\b(postgres(?:ql)?|rediss?)://[^\s"'<>]+`),
 		regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._\-]{24,}`),
 	}
 	markdownImageExfilRe = regexp.MustCompile(`!\[([^\]]*)\]\((https?://[^)\s]+)\)`)

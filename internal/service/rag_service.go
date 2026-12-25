@@ -48,6 +48,7 @@ type RAGService struct {
 	queryCache *QueryResponseLRU
 	webSearch  *websearch.Manager
 	classifier domain.DecisionClassifier
+	fileClient domain.FileStorageClient
 }
 
 func NewRAGService(
@@ -93,6 +94,15 @@ func (s *RAGService) WithWebSearch(ws *websearch.Manager) *RAGService {
 func (s *RAGService) WithClassifier(cl domain.DecisionClassifier) *RAGService {
 	s.classifier = cl
 	return s
+}
+
+func (s *RAGService) WithFileClient(fc domain.FileStorageClient) *RAGService {
+	s.fileClient = fc
+	return s
+}
+
+func (s *RAGService) FileStorageEnabled() bool {
+	return s.fileClient != nil && s.fileClient.Enabled()
 }
 
 func (s *RAGService) WithDefaults(routerModel string, maxContextTokens int) *RAGService {
@@ -432,13 +442,20 @@ func (s *RAGService) Query(ctx context.Context, req domain.QueryRequest) (*domai
 		securityWarnings = append(securityWarnings, qGuard.Signals...)
 	}
 	for i := range req.History {
+		hGuard := InspectDirectPromptInjection(req.History[i].Content)
+		if hGuard.Blocked {
+			s.logger.Warn("blocked prompt injection in chat history", "role", req.History[i].Role, "signals", hGuard.Signals)
+			return nil, fmt.Errorf("%w: detected %s in history", domain.ErrPromptInjection, strings.Join(hGuard.Signals, ", "))
+		}
 		if strings.EqualFold(req.History[i].Role, "user") {
-			hGuard := InspectDirectPromptInjection(req.History[i].Content)
-			if hGuard.Blocked {
-				s.logger.Warn("blocked prompt injection in chat history", "signals", hGuard.Signals)
-				return nil, fmt.Errorf("%w: detected %s in history", domain.ErrPromptInjection, strings.Join(hGuard.Signals, ", "))
-			}
 			req.History[i].Content = hGuard.Sanitized
+		} else {
+			// Also sanitize non-user (assistant) history turns against spoofed indirect directives
+			cleanHist, mod := SanitizeUntrustedContext(hGuard.Sanitized)
+			req.History[i].Content = cleanHist
+			if mod {
+				securityWarnings = append(securityWarnings, "history_context_sanitized")
+			}
 		}
 	}
 	if req.Namespace == "" {

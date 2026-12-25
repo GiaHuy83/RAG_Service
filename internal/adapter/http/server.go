@@ -2,14 +2,19 @@ package httpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"rag-service/internal/domain"
 	"rag-service/internal/service"
@@ -25,12 +30,57 @@ const (
 	ctxScopeToken ctxKey = "rag_is_scope_token"
 )
 
+type rateWindow struct {
+	count     int
+	expiresAt time.Time
+}
+
+type rateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	entries map[string]*rateWindow
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		window:  window,
+		entries: make(map[string]*rateWindow),
+	}
+}
+
+func (rl *rateLimiter) allow(key string) bool {
+	if rl == nil || rl.limit <= 0 {
+		return true
+	}
+	now := time.Now()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.entries) > 2000 {
+		for k, v := range rl.entries {
+			if now.After(v.expiresAt) {
+				delete(rl.entries, k)
+			}
+		}
+	}
+	cur, ok := rl.entries[key]
+	if !ok || now.After(cur.expiresAt) {
+		rl.entries[key] = &rateWindow{count: 1, expiresAt: now.Add(rl.window)}
+		return true
+	}
+	cur.count++
+	return cur.count <= rl.limit
+}
+
 type Server struct {
-	svc         *service.RAGService
-	apiKeys     []string
-	scopeSecret string
-	logger      *slog.Logger
-	mux         *http.ServeMux
+	svc           *service.RAGService
+	apiKeys       []string
+	scopeSecret   string
+	logger        *slog.Logger
+	mux           *http.ServeMux
+	queryLimiter  *rateLimiter
+	uploadLimiter *rateLimiter
 }
 
 func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server {
@@ -42,20 +92,24 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 		secret = apiKeys[0]
 	}
 	s := &Server{
-		svc:         svc,
-		apiKeys:     apiKeys,
-		scopeSecret: secret,
-		logger:      logger,
-		mux:         http.NewServeMux(),
+		svc:           svc,
+		apiKeys:       apiKeys,
+		scopeSecret:   secret,
+		logger:        logger,
+		mux:           http.NewServeMux(),
+		queryLimiter:  newRateLimiter(60, time.Minute),
+		uploadLimiter: newRateLimiter(20, time.Minute),
 	}
 
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.Handle("POST /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleIngestDocument)))
-	s.mux.Handle("POST /api/v1/documents/upload", s.requireAPIKey(http.HandlerFunc(s.handleUploadDocument)))
+	s.mux.Handle("POST /api/v1/documents/upload", s.requireAPIKey(s.withRateLimit(s.uploadLimiter, http.HandlerFunc(s.handleUploadDocument))))
+	s.mux.Handle("POST /api/v1/documents/from-file", s.requireAPIKey(s.withRateLimit(s.uploadLimiter, http.HandlerFunc(s.handleIngestFromFileService))))
 	s.mux.Handle("POST /api/v1/documents/sync", s.requireAPIKey(http.HandlerFunc(s.handleSyncCodeFiles)))
-	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(http.HandlerFunc(s.handleOCRPreview)))
+	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(s.withRateLimit(s.uploadLimiter, http.HandlerFunc(s.handleOCRPreview))))
 	s.mux.Handle("PATCH /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
 	s.mux.Handle("PUT /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
+	s.mux.Handle("GET /api/v1/documents/{id}/original", s.requireAuthOrScope(http.HandlerFunc(s.handleGetOriginalFileURL)))
 	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
 
 	s.mux.Handle("POST /api/v1/auth/scope-token", s.requireAPIKey(http.HandlerFunc(s.handleIssueScopeToken)))
@@ -68,10 +122,20 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 	s.mux.Handle("GET /api/v1/documents/{id}/sections", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleListSections)))
 	s.mux.Handle("GET /api/v1/kb/toc", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleKBTOC)))
 	s.mux.Handle("GET /api/v1/kb/index-search", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleKBIndexSearch)))
-	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleSearch)))
-	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleQuery)))
+	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKeyOrScope(s.withRateLimit(s.queryLimiter, http.HandlerFunc(s.handleSearch))))
+	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKeyOrScope(s.withRateLimit(s.queryLimiter, http.HandlerFunc(s.handleQuery))))
 
 	return s
+}
+
+// SetRateLimits overrides default per-minute rate limits (useful for tests or custom deployment quotas).
+func (s *Server) SetRateLimits(queryPerMin, uploadPerMin int) {
+	if queryPerMin > 0 {
+		s.queryLimiter = newRateLimiter(queryPerMin, time.Minute)
+	}
+	if uploadPerMin > 0 {
+		s.uploadLimiter = newRateLimiter(uploadPerMin, time.Minute)
+	}
 }
 
 func (s *Server) SetScopeSecret(secret string) {
@@ -97,7 +161,41 @@ func (s *Server) MountConsole(handler http.Handler) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) withRateLimit(rl *rateLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := clientRateKey(r)
+		if !rl.allow(key) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests, please retry later")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func clientRateKey(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-RAG-Scope-Token")); tok != "" {
+		sum := sha256.Sum256([]byte(tok))
+		return "scope:" + hex.EncodeToString(sum[:8])
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer rscope_") {
+		sum := sha256.Sum256([]byte(auth))
+		return "scope:" + hex.EncodeToString(sum[:8])
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		return "ip:" + strings.TrimSpace(strings.Split(xff, ",")[0])
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return "ip:" + host
+	}
+	return "ip:" + r.RemoteAddr
 }
 
 func (s *Server) requireAPIKey(next http.Handler) http.Handler {
@@ -181,6 +279,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"default_chat":  defChat,
 		"default_embed": defEmbed,
 		"web_search":    s.svc.ActiveWebSearchEngine(),
+		"file_storage":  s.svc.FileStorageEnabled(),
 	})
 }
 
@@ -215,6 +314,43 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleIngestFromFileService(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
+		return
+	}
+	var req domain.IngestFromFileRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON payload")
+		return
+	}
+	res, err := s.svc.IngestFromFileService(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleGetOriginalFileURL(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sc, _, isToken := scopeFromRequest(r)
+	var overrideScope *domain.AccessScope
+	var callerRoles []string
+	if isToken || sc.BypassRBAC || len(sc.CallerRoles) > 0 {
+		overrideScope = &sc
+	} else {
+		callerRoles = splitCSVParam(r.URL.Query().Get("caller_roles"))
+	}
+	ref, err := s.svc.GetOriginalFileURL(r.Context(), id, callerRoles, overrideScope)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ref)
 }
 
 func (s *Server) handleOCRPreview(w http.ResponseWriter, r *http.Request) {
