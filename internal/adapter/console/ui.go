@@ -100,6 +100,7 @@ const consoleHTML = `<!DOCTYPE html>
         <button class="nav-tab active" data-tab="chat" onclick="switchTab('chat')">RAG Playground</button>
         <button class="nav-tab" data-tab="toc" onclick="switchTab('toc')">Mục lục Tri thức (Tree TOC)</button>
         <button class="nav-tab" data-tab="docs" onclick="switchTab('docs')">Tài liệu &amp; Chunks</button>
+        <button class="nav-tab" data-tab="rbac" onclick="switchTab('rbac')">Phân quyền Role (RBAC)</button>
         <button class="nav-tab" data-tab="providers" onclick="switchTab('providers')">Cổng nhập Key AI</button>
         <button class="nav-tab" data-tab="mcp" onclick="switchTab('mcp')">MCP &amp; Tích hợp</button>
       </div>
@@ -192,12 +193,59 @@ const consoleHTML = `<!DOCTYPE html>
           <div style="overflow-x:auto">
             <table>
               <thead>
-                <tr><th>ID</th><th>Tiêu đề</th><th>Namespace</th><th>Chunks (Size/Overlap)</th><th>Embed AI</th><th>Thao tác</th></tr>
+                <tr><th>ID</th><th>Tiêu đề</th><th>Namespace</th><th>Quyền (Roles)</th><th>Chunks (Size/Overlap)</th><th>Embed AI</th><th>Thao tác</th></tr>
               </thead>
               <tbody id="docs-tbody">
-                <tr><td colspan="6" style="text-align:center;color:var(--muted)">Chưa có tài liệu nào.</td></tr>
+                <tr><td colspan="7" style="text-align:center;color:var(--muted)">Chưa có tài liệu nào.</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2B: RBAC Role Policies & Scope Token -->
+      <section id="tab-rbac" class="hidden">
+        <div class="panel">
+          <h3 style="margin-bottom:8px;">Chính sách Phân quyền theo Role (RBAC Guardrails)</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-bottom:14px;">Giới hạn nhánh mục lục (<code>category_path</code>), quyền duyệt Web và trần token cho từng vai trò người dùng. Tài liệu gắn <code>allowed_roles</code> riêng sẽ chỉ hiển thị cho đúng role được phép.</p>
+          <div class="row-2">
+            <div class="form-group"><label>Namespace</label><input id="rbac-ns" value="default" /></div>
+            <div class="form-group"><label>Role (vd: guest, customer, staff, finance, admin)</label><input id="rbac-role" placeholder="customer" /></div>
+          </div>
+          <div class="row-2">
+            <div class="form-group"><label>Allowed Category Prefixes (phân cách dấu phẩy, * = tất cả)</label><input id="rbac-allow" value="*" placeholder="faq, commerce/products" /></div>
+            <div class="form-group"><label>Denied Category Prefixes (từ chối tuyệt đối)</label><input id="rbac-deny" placeholder="finance, hr, code" /></div>
+          </div>
+          <div class="row-2" style="align-items:center">
+            <div class="form-group"><label>Max Context Tokens (0 = dùng mặc định 2200)</label><input id="rbac-maxtok" type="number" value="0" min="0" /></div>
+            <label class="toggle-row" style="margin-top:10px;"><input id="rbac-web" type="checkbox" checked /> <span>Cho phép Role này dùng Web Search Toggle</span></label>
+          </div>
+          <button class="btn-primary" onclick="saveRolePolicy()">Lưu Chính sách Role</button>
+        </div>
+
+        <div class="panel">
+          <div class="toolbar">
+            <h3>Danh sách Role Policies</h3>
+            <button class="btn-secondary btn-sm" onclick="loadRolePolicies()">Làm mới</button>
+          </div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th>Namespace</th><th>Role</th><th>Allowed Prefixes</th><th>Denied Prefixes</th><th>Web</th><th>Thao tác</th></tr></thead>
+              <tbody id="rbac-tbody"><tr><td colspan="6" style="text-align:center;color:var(--muted)">Chưa có policy nào.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3 style="margin-bottom:8px;">Cấp Signed Scope Token (<code>rscope_...</code>) cho Frontend</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">Tạo token đã ký HMAC-SHA256 để gắn vào ứng dụng web/mobile. Người dùng cuối không thể tự sửa JSON để giả mạo quyền <code>admin</code>.</p>
+          <div class="row-2">
+            <div class="form-group"><label>Namespace</label><input id="tok-ns" value="default" /></div>
+            <div class="form-group"><label>Roles (phân cách dấu phẩy)</label><input id="tok-roles" value="customer" /></div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <button class="btn-primary" onclick="mintScopeToken()">Tạo Scope Token</button>
+            <input id="tok-out" readonly placeholder="Token rscope_... sẽ hiện ở đây" style="flex:1;min-width:240px" class="mono" />
           </div>
         </div>
       </section>
@@ -274,7 +322,11 @@ const consoleHTML = `<!DOCTYPE html>
         <input id="in-summary" placeholder="Quy định hoàn tiền đơn hàng qua PayOS trong 30 ngày..." />
       </div>
       <div class="row-2">
-        <div class="form-group"><label>Allowed Roles (RBAC, mặc định *)</label><input id="in-roles" value="*" placeholder="*, admin, finance, staff" /></div>
+        <div class="form-group">
+          <label>Quyền truy cập tài liệu (Allowed Roles — Chọn nhanh hoặc nhập tay)</label>
+          <div id="in-role-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
+          <input id="in-roles" value="*" placeholder="*, admin, finance, staff" />
+        </div>
         <div class="form-group"><label>Source / Đường dẫn File (cho Upsert)</label><input id="in-source" placeholder="vd: policies/refund.md hoặc src/auth.go" /></div>
       </div>
       <label class="toggle-row" style="margin-bottom:8px;"><input id="in-autoclassify" type="checkbox" checked /> <span>Tự động phân loại Category Path &amp; Summary bằng AI khi nạp</span></label>
@@ -288,6 +340,28 @@ const consoleHTML = `<!DOCTYPE html>
         <textarea id="in-content" placeholder="# Chương 1: Quy định chung&#10;Nội dung tài liệu..."></textarea>
       </div>
       <button class="btn-primary" style="width:100%" id="btn-ingest" onclick="submitIngest()">Chunking + Embedding &amp; Lưu vào Supabase</button>
+    </div>
+  </div>
+
+  <!-- Document Permissions Modal -->
+  <div id="perm-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:520px">
+      <div class="modal-head">
+        <h3 id="perm-title">Phân quyền Tài liệu</h3>
+        <button class="btn-secondary btn-sm" onclick="closeModal('perm-modal')">Đóng</button>
+      </div>
+      <input type="hidden" id="perm-doc-id" />
+      <p style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">Chọn những vai trò được phép tìm kiếm &amp; hỏi đáp trên tài liệu này (cập nhật tức thì, không cần chạy lại Embedding).</p>
+      <div class="form-group">
+        <label>Chọn nhanh Role</label>
+        <div id="perm-role-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;"></div>
+        <input id="perm-roles" placeholder="*, admin, finance, staff" />
+      </div>
+      <div class="form-group">
+        <label>Category Path (tuỳ chọn)</label>
+        <input id="perm-cat" placeholder="policies/finance" />
+      </div>
+      <button class="btn-primary" style="width:100%" onclick="saveDocPermissions()">Lưu Quyền Truy cập</button>
     </div>
   </div>
 
@@ -366,11 +440,43 @@ const consoleHTML = `<!DOCTYPE html>
     }
 
     async function apiFetch(url, opts = {}) {
-      const headers = Object.assign({ "X-API-Key": apiKey }, opts.headers || {});
+      const baseHeaders = { "X-API-Key": apiKey };
+      if (!opts.skipAdminBypass) baseHeaders["X-RAG-Admin"] = "true";
+      const headers = Object.assign(baseHeaders, opts.headers || {});
       const res = await fetch(url, Object.assign({}, opts, { headers }));
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error?.message || data.error || ("HTTP " + res.status));
       return data;
+    }
+
+    const PRESET_ROLES = ["*", "guest", "customer", "member", "staff", "support", "finance", "hr", "manager", "admin"];
+
+    function renderRoleChips(containerId, inputId) {
+      const container = document.getElementById(containerId);
+      const input = document.getElementById(inputId);
+      if (!container || !input) return;
+      const cur = (input.value || "*").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+      container.innerHTML = PRESET_ROLES.map(r => {
+        const active = cur.includes(r);
+        const label = r === "*" ? "🌐 Công khai (*)" : ("🔒 " + r);
+        const style = active
+          ? "background:var(--accent);color:#fff;border:1px solid var(--accent);"
+          : "background:#0d1320;color:var(--muted);border:1px solid var(--border);";
+        return '<button type="button" class="btn-sm" style="' + style + '" onclick="toggleRoleChip(\'' + containerId + '\',\'' + inputId + '\',\'' + r + '\')">' + label + '</button>';
+      }).join("");
+    }
+
+    function toggleRoleChip(containerId, inputId, role) {
+      const input = document.getElementById(inputId);
+      if (role === "*") {
+        input.value = "*";
+      } else {
+        let cur = (input.value || "").split(",").map(s => s.trim().toLowerCase()).filter(s => s && s !== "*");
+        if (cur.includes(role)) cur = cur.filter(x => x !== role);
+        else cur.push(role);
+        input.value = cur.length ? cur.join(", ") : "*";
+      }
+      renderRoleChips(containerId, inputId);
     }
 
     async function login() {
@@ -395,12 +501,13 @@ const consoleHTML = `<!DOCTYPE html>
     function logout() { sessionStorage.removeItem("rag_api_key"); location.reload(); }
 
     function switchTab(name) {
-      ["chat", "toc", "docs", "providers", "mcp"].forEach(t => {
+      ["chat", "toc", "docs", "rbac", "providers", "mcp"].forEach(t => {
         document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
       });
       document.querySelectorAll(".nav-tab").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === name));
       if (name === "toc") loadTOC("");
       if (name === "docs") loadDocs();
+      if (name === "rbac") loadRolePolicies();
       if (name === "providers") loadProviders();
       if (name === "mcp") renderMCPSnippets();
     }
@@ -432,6 +539,7 @@ const consoleHTML = `<!DOCTYPE html>
         const callerRoles = rawRoles ? rawRoles.split(",").map(s => s.trim()).filter(Boolean) : [];
         const res = await apiFetch("/api/v1/rag/query", {
           method: "POST",
+          skipAdminBypass: callerRoles.length > 0,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             query: q,
@@ -472,21 +580,32 @@ const consoleHTML = `<!DOCTYPE html>
         const data = await apiFetch("/api/v1/documents");
         const tbody = document.getElementById("docs-tbody");
         if (!data.items || !data.items.length) {
-          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">Chưa có tài liệu nào.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px;">Chưa có tài liệu nào.</td></tr>';
           return;
         }
-        tbody.innerHTML = data.items.map(d => ` + "`" + `<tr>
-          <td class="mono">${d.id}</td>
-          <td><strong>${escapeHTML(d.title)}</strong></td>
-          <td class="mono">${escapeHTML(d.namespace)}</td>
-          <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
-          <td>${d.embed_provider || "FTS only"}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
-          <td style="display:flex;gap:6px">
-            <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
-            <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
-            <button class="btn-danger btn-sm" onclick="deleteDoc('${d.id}')">Xóa</button>
-          </td>
-        </tr>` + "`" + `).join("");
+        tbody.innerHTML = data.items.map(d => {
+          const roles = (d.allowed_roles && d.allowed_roles.length) ? d.allowed_roles : ["*"];
+          const isPublic = roles.includes("*");
+          const roleBadge = isPublic
+            ? '<span class="badge">🌐 Công khai (*)</span>'
+            : '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">🔒 ' + escapeHTML(roles.join(", ")) + '</span>';
+          const rolesEsc = escapeHTML(roles.join(", "));
+          const catEsc = escapeHTML(d.category_path || "general");
+          return ` + "`" + `<tr>
+            <td class="mono">${d.id}</td>
+            <td><strong>${escapeHTML(d.title)}</strong></td>
+            <td class="mono">${escapeHTML(d.namespace)}</td>
+            <td>${roleBadge}</td>
+            <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
+            <td>${d.embed_provider || "FTS only"}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
+            <td style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn-secondary btn-sm" onclick="openPermModal('${d.id}','${escapeHTML(d.title)}','${rolesEsc}','${catEsc}')">Phân quyền</button>
+              <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
+              <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
+              <button class="btn-danger btn-sm" onclick="deleteDoc('${d.id}')">Xóa</button>
+            </td>
+          </tr>` + "`" + `;
+        }).join("");
       } catch (e) { toast("Lỗi tải tài liệu: " + e.message); }
     }
 
@@ -512,9 +631,101 @@ const consoleHTML = `<!DOCTYPE html>
 
     function openIngestModal() {
       document.getElementById("in-file").value = "";
+      document.getElementById("in-roles").value = "*";
+      renderRoleChips("in-role-chips", "in-roles");
       document.getElementById("ocr-box").classList.add("hidden");
       document.getElementById("ocr-status").textContent = "Có thể bấm xem trước OCR hoặc bấm thẳng nút Nạp bên dưới.";
       document.getElementById("ingest-modal").classList.remove("hidden");
+    }
+
+    function openPermModal(id, title, rolesStr, catPath) {
+      document.getElementById("perm-doc-id").value = id;
+      document.getElementById("perm-title").textContent = "Phân quyền: " + title;
+      document.getElementById("perm-roles").value = rolesStr || "*";
+      document.getElementById("perm-cat").value = catPath || "general";
+      renderRoleChips("perm-role-chips", "perm-roles");
+      document.getElementById("perm-modal").classList.remove("hidden");
+    }
+
+    async function saveDocPermissions() {
+      const id = document.getElementById("perm-doc-id").value;
+      const roles = (document.getElementById("perm-roles").value || "*").split(",").map(s => s.trim()).filter(Boolean);
+      const cat = document.getElementById("perm-cat").value.trim();
+      try {
+        await apiFetch("/api/v1/documents/" + encodeURIComponent(id) + "/permissions", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ allowed_roles: roles.length ? roles : ["*"], category_path: cat || undefined })
+        });
+        toast("Đã cập nhật quyền truy cập!");
+        closeModal("perm-modal");
+        loadDocs();
+      } catch (e) { toast("Lỗi cập nhật quyền: " + e.message); }
+    }
+
+    async function loadRolePolicies() {
+      try {
+        const data = await apiFetch("/api/v1/rbac/policies");
+        const tbody = document.getElementById("rbac-tbody");
+        if (!data.items || !data.items.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">Chưa có role policy nào.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = data.items.map(p => ` + "`" + `<tr>
+          <td class="mono">${escapeHTML(p.namespace)}</td>
+          <td><strong>${escapeHTML(p.role)}</strong></td>
+          <td class="mono">${escapeHTML((p.allowed_prefixes||[]).join(", "))}</td>
+          <td class="mono">${escapeHTML((p.denied_prefixes||[]).join(", "))}</td>
+          <td>${p.allow_web_search ? "Cho phép" : "Khoá"}</td>
+          <td><button class="btn-danger btn-sm" onclick="deleteRolePolicy('${escapeHTML(p.namespace)}','${escapeHTML(p.role)}')">Xóa</button></td>
+        </tr>` + "`" + `).join("");
+      } catch (e) { toast("Lỗi tải policies: " + e.message); }
+    }
+
+    async function saveRolePolicy() {
+      const ns = document.getElementById("rbac-ns").value.trim() || "default";
+      const role = document.getElementById("rbac-role").value.trim();
+      if (!role) { toast("Vui lòng nhập tên Role"); return; }
+      const allow = document.getElementById("rbac-allow").value.split(",").map(s => s.trim()).filter(Boolean);
+      const deny = document.getElementById("rbac-deny").value.split(",").map(s => s.trim()).filter(Boolean);
+      try {
+        await apiFetch("/api/v1/rbac/policies", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            namespace: ns,
+            role: role,
+            allowed_prefixes: allow.length ? allow : ["*"],
+            denied_prefixes: deny,
+            allow_web_search: document.getElementById("rbac-web").checked,
+            max_context_tokens: parseInt(document.getElementById("rbac-maxtok").value, 10) || 0
+          })
+        });
+        toast("Đã lưu policy cho role " + role);
+        loadRolePolicies();
+      } catch (e) { toast("Lỗi lưu policy: " + e.message); }
+    }
+
+    async function deleteRolePolicy(ns, role) {
+      try {
+        await apiFetch("/api/v1/rbac/policies/" + encodeURIComponent(ns) + "/" + encodeURIComponent(role), { method: "DELETE" });
+        toast("Đã xóa policy!");
+        loadRolePolicies();
+      } catch (e) { toast("Lỗi xóa policy: " + e.message); }
+    }
+
+    async function mintScopeToken() {
+      const ns = document.getElementById("tok-ns").value.trim() || "default";
+      const roles = document.getElementById("tok-roles").value.split(",").map(s => s.trim()).filter(Boolean);
+      try {
+        const res = await apiFetch("/api/v1/auth/scope-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ namespace: ns, roles: roles, ttl_seconds: 3600 })
+        });
+        document.getElementById("tok-out").value = res.token || "";
+        toast("Đã tạo Scope Token (hết hạn sau 1 giờ)!");
+      } catch (e) { toast("Lỗi tạo token: " + e.message); }
     }
     function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
 

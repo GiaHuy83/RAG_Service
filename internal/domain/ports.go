@@ -51,6 +51,7 @@ type RAGRepository interface {
 
 	SaveDocumentWithChunks(ctx context.Context, doc *Document, chunks []Chunk) error
 	UpsertDocumentWithChunks(ctx context.Context, doc *Document, chunks []Chunk) error
+	UpdateDocumentPermissions(ctx context.Context, id string, allowedRoles []string, categoryPath *string) (*Document, error)
 	GetDocument(ctx context.Context, id string) (*Document, error)
 	GetDocumentBySource(ctx context.Context, namespace, source string) (*Document, error)
 	ListDocuments(ctx context.Context, namespace, search string, limit, offset int) ([]*Document, int64, error)

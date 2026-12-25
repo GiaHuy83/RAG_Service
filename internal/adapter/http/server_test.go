@@ -202,4 +202,98 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for customer reading admin doc, got %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 8. Test PATCH /api/v1/documents/{id}/permissions + MCP initialize instructions + MCP RBAC tools
+	pubDoc, err := svc.IngestDocument(context.Background(), domain.IngestDocumentRequest{
+		Title:         "Chính sách Nội bộ",
+		Namespace:     "app",
+		EmbedProvider: "none",
+		Content:       "# Nội quy\nTài liệu ban đầu công khai.",
+	})
+	if err != nil {
+		t.Fatalf("public doc ingest failed: %v", err)
+	}
+	// Customer can read initially
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+pubDoc.ID+"/sections", nil)
+	req.Header.Set("Authorization", "Bearer "+tokRes.Token)
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK before restricting, got %d", rec.Code)
+	}
+
+	// Restrict via MCP update_document_permissions
+	permCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "update_document_permissions",
+			"arguments": map[string]any{
+				"document_id":   pubDoc.ID,
+				"allowed_roles": []string{"admin", "finance"},
+			},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(permCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "finance") {
+		t.Fatalf("MCP update_document_permissions = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Customer is now immediately blocked (403)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+pubDoc.ID+"/sections", nil)
+	req.Header.Set("Authorization", "Bearer "+tokRes.Token)
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden after restricting permissions, got %d", rec.Code)
+	}
+
+	// MCP initialize must include MANDATORY DOCUMENT PERMISSION & RBAC PROTOCOL instructions
+	initCall := `{"jsonrpc":"2.0","id":6,"method":"initialize","params":{}}`
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(initCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "MANDATORY DOCUMENT PERMISSION") {
+		t.Fatalf("MCP initialize missing RBAC instructions: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// MCP browse_knowledge_toc with caller_roles=["guest"] hides restricted doc, ["admin"] shows [roles: admin, finance]
+	guestTocCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "browse_knowledge_toc",
+			"arguments": map[string]any{"namespace": "app", "caller_roles": []string{"guest"}},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(guestTocCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), pubDoc.ID) {
+		t.Fatalf("MCP guest TOC leaked restricted doc: %s", rec.Body.String())
+	}
+
+	adminTocCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "browse_knowledge_toc",
+			"arguments": map[string]any{"namespace": "app", "caller_roles": []string{"admin"}},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(adminTocCall))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "[roles: admin, finance]") {
+		t.Fatalf("MCP admin TOC missing [roles: admin, finance] badge: %s", rec.Body.String())
+	}
 }

@@ -54,6 +54,8 @@ func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server
 	s.mux.Handle("POST /api/v1/documents/upload", s.requireAPIKey(http.HandlerFunc(s.handleUploadDocument)))
 	s.mux.Handle("POST /api/v1/documents/sync", s.requireAPIKey(http.HandlerFunc(s.handleSyncCodeFiles)))
 	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(http.HandlerFunc(s.handleOCRPreview)))
+	s.mux.Handle("PATCH /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
+	s.mux.Handle("PUT /api/v1/documents/{id}/permissions", s.requireAPIKey(http.HandlerFunc(s.handleUpdateDocumentPermissions)))
 	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
 
 	s.mux.Handle("POST /api/v1/auth/scope-token", s.requireAPIKey(http.HandlerFunc(s.handleIssueScopeToken)))
@@ -486,6 +488,26 @@ func (s *Server) handleKBIndexSearch(w http.ResponseWriter, r *http.Request) {
 		items = []domain.DocumentIndexEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleUpdateDocumentPermissions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read body")
+		return
+	}
+	var req domain.UpdateDocumentPermissionsRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
+		return
+	}
+	doc, err := s.svc.UpdateDocumentPermissions(r.Context(), id, req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, doc)
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {

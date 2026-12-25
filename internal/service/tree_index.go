@@ -375,6 +375,11 @@ func renderTOCMarkdown(ns, currentPath string, total int, branches []domain.TOCB
 	if len(docs) > 0 {
 		sb.WriteString("## Documents at This Node\n")
 		for _, d := range docs {
+			roles := d.AllowedRoles
+			if len(roles) == 0 {
+				roles = []string{"*"}
+			}
+			roleTag := "[roles: " + strings.Join(roles, ", ") + "]"
 			xref := ""
 			if d.IsCrossRef {
 				xref = " [xref from " + d.CategoryPath + "]"
@@ -387,7 +392,7 @@ func renderTOCMarkdown(ns, currentPath string, total int, branches []domain.TOCB
 				}
 				outline = " | Sections: " + strings.Join(d.TOCOutline[:maxH], ", ")
 			}
-			sb.WriteString(fmt.Sprintf("- [%s] **%s**%s — %s%s\n", d.ID, d.Title, xref, d.Summary, outline))
+			sb.WriteString(fmt.Sprintf("- [%s] **%s** %s%s — %s%s\n", d.ID, d.Title, roleTag, xref, d.Summary, outline))
 		}
 	}
 	if len(branches) == 0 && len(docs) == 0 {
@@ -450,6 +455,7 @@ func (s *RAGService) ReadDocumentSectionsScoped(ctx context.Context, documentID,
 		Title:        doc.Title,
 		Source:       doc.Source,
 		CategoryPath: doc.CategoryPath,
+		AllowedRoles: doc.AllowedRoles,
 		Summary:      doc.Summary,
 		TOCOutline:   doc.TOCOutline,
 		TotalTokens:  totalTokens,

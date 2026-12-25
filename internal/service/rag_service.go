@@ -795,6 +795,23 @@ func (s *RAGService) DeleteDocument(ctx context.Context, id string) error {
 	return nil
 }
 
+func (s *RAGService) UpdateDocumentPermissions(ctx context.Context, id string, req domain.UpdateDocumentPermissionsRequest) (*domain.Document, error) {
+	roles := NormalizeAllowedRoles(req.AllowedRoles)
+	var catPtr *string
+	if req.CategoryPath != nil && strings.TrimSpace(*req.CategoryPath) != "" {
+		norm := NormalizeCategoryPath(*req.CategoryPath)
+		catPtr = &norm
+	}
+	doc, err := s.repo.UpdateDocumentPermissions(ctx, id, roles, catPtr)
+	if err != nil {
+		return nil, err
+	}
+	if s.indexCache != nil {
+		s.indexCache.Invalidate(doc.Namespace)
+	}
+	return doc, nil
+}
+
 func (s *RAGService) GetStats(ctx context.Context) (*domain.RAGStats, error) {
 	return s.repo.GetStats(ctx)
 }

@@ -91,6 +91,30 @@ func (s *Store) UpsertDocumentWithChunks(ctx context.Context, doc *domain.Docume
 	return s.SaveDocumentWithChunks(ctx, doc, chunks)
 }
 
+func (s *Store) UpdateDocumentPermissions(_ context.Context, id string, allowedRoles []string, categoryPath *string) (*domain.Document, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.docs[id]
+	if !ok {
+		return nil, domain.ErrDocumentNotFound
+	}
+	roles := cloneStringSlice(allowedRoles)
+	if len(roles) == 0 {
+		roles = []string{"*"}
+	}
+	d.AllowedRoles = roles
+	if categoryPath != nil && strings.TrimSpace(*categoryPath) != "" {
+		d.CategoryPath = strings.TrimSpace(*categoryPath)
+	}
+	d.UpdatedAt = time.Now().UTC()
+	chunks := s.chunks[id]
+	for i := range chunks {
+		chunks[i].AllowedRoles = cloneStringSlice(roles)
+	}
+	s.chunks[id] = chunks
+	return cloneDoc(d), nil
+}
+
 func (s *Store) GetDocumentBySource(_ context.Context, namespace, source string) (*domain.Document, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

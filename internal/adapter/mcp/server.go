@@ -202,7 +202,12 @@ func (s *Server) HandleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 			Result: map[string]any{
 				"protocolVersion": protocolVersion,
 				"capabilities":    map[string]any{"tools": map[string]any{}, "resources": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "rag-service-mcp", "version": "1.0.0"},
+				"serverInfo":      map[string]any{"name": "rag-service-mcp", "version": "2.0.0"},
+				"instructions": "MANDATORY DOCUMENT PERMISSION & RBAC PROTOCOL:\n" +
+					"1. Every knowledge document has `allowed_roles` permissions (e.g. [\"*\"] for public, or restricted roles like [\"admin\", \"finance\", \"staff\"]).\n" +
+					"2. BEFORE INGESTING (`ingest_document`, `ingest_file_ocr`, `sync_code_files`): Carefully evaluate document sensitivity! Never leave confidential, internal, HR, finance, or private source-code documents at default [\"*\"] without confirming with the user — set `allowed_roles` explicitly (or update existing docs via `update_document_permissions`).\n" +
+					"3. BEFORE BROWSING OR QUERYING (`browse_knowledge_toc`, `search_knowledge_index`, `read_document_sections`, `search_chunks`, `rag_query`): Inspect the `[roles: ...]` badge on documents and ALWAYS pass `caller_roles` matching the authenticated user's actual role! Never expose, quote, or summarize restricted documents to unauthorized roles.\n" +
+					"4. FRONTEND / APP INTEGRATION: Never expose `X-API-Key` in browser code. Always mint a role-locked `rscope_...` token on the backend via `issue_scope_token` (`POST /api/v1/auth/scope-token`) and send `Authorization: Bearer rscope_...`.",
 			},
 		}
 	case "ping":
@@ -242,7 +247,7 @@ func toolDefinitions() []map[string]any {
 					"summary":          map[string]any{"type": "string"},
 					"auto_classify":    map[string]any{"type": "boolean", "description": "Auto-assign category_path, cross_paths and summary using AI"},
 					"upsert_by_source": map[string]any{"type": "boolean", "description": "Skip unchanged content_hash or replace existing doc with same source"},
-					"allowed_roles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "RBAC roles permitted to query this doc (default ['*'])"},
+					"allowed_roles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CRITICAL RBAC PERMISSION: Roles allowed to read/query this doc (default ['*']). Set explicitly (e.g. ['admin','finance']) for sensitive docs!"},
 					"chunk_size":       map[string]any{"type": "integer"},
 					"chunk_overlap":    map[string]any{"type": "integer"},
 				},
@@ -282,16 +287,19 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"filename":       map[string]any{"type": "string"},
-					"data_base64":    map[string]any{"type": "string"},
-					"title":          map[string]any{"type": "string"},
-					"namespace":      map[string]any{"type": "string"},
-					"category_path":  map[string]any{"type": "string"},
-					"cross_paths":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"auto_classify":  map[string]any{"type": "boolean"},
-					"ocr_mode":       map[string]any{"type": "string", "description": "auto | force_ocr | native_only"},
-					"ocr_provider":   map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
-					"embed_provider": map[string]any{"type": "string"},
+					"filename":         map[string]any{"type": "string"},
+					"data_base64":      map[string]any{"type": "string"},
+					"title":            map[string]any{"type": "string"},
+					"source":           map[string]any{"type": "string"},
+					"namespace":        map[string]any{"type": "string"},
+					"category_path":    map[string]any{"type": "string"},
+					"cross_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"allowed_roles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CRITICAL RBAC PERMISSION: Roles allowed to read/query this uploaded file (default ['*']). Set explicitly for sensitive PDFs/images!"},
+					"upsert_by_source": map[string]any{"type": "boolean"},
+					"auto_classify":    map[string]any{"type": "boolean"},
+					"ocr_mode":         map[string]any{"type": "string", "description": "auto | force_ocr | native_only"},
+					"ocr_provider":     map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
+					"embed_provider":   map[string]any{"type": "string"},
 				},
 				"required": []string{"filename", "data_base64"},
 			},
@@ -312,47 +320,98 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "browse_knowledge_toc",
-			"description": "Entry-point Hierarchical Table of Contents (Tree TOC) browser. Start with empty path '' to see top branches, then drill down to specific category paths (O(log N) navigation for 10,000+ docs).",
+			"description": "Entry-point Hierarchical Table of Contents (Tree TOC) browser. Shows `[roles: ...]` on every doc. Pass `caller_roles` to filter strictly by end-user role.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"namespace": map[string]any{"type": "string"},
-					"path":      map[string]any{"type": "string", "description": "Category path prefix (empty for root entry point)"},
-					"limit":     map[string]any{"type": "integer"},
+					"namespace":    map[string]any{"type": "string"},
+					"path":         map[string]any{"type": "string", "description": "Category path prefix (empty for root entry point)"},
+					"caller_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Caller roles for RBAC filtering (omit for admin/full view)"},
+					"limit":        map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "search_knowledge_index",
-			"description": "Fast keyword search across document titles, category paths, summaries, and headings without reading chunk contents.",
+			"description": "Fast keyword search across document titles, category paths, summaries, and headings without reading chunk contents. Respects `caller_roles` RBAC.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":     map[string]any{"type": "string"},
-					"namespace": map[string]any{"type": "string"},
-					"limit":     map[string]any{"type": "integer"},
+					"query":        map[string]any{"type": "string"},
+					"namespace":    map[string]any{"type": "string"},
+					"caller_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"limit":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"query"},
 			},
 		},
 		{
 			"name":        "read_document_sections",
-			"description": "Read clean, de-overlapped logical # Heading sections of a target document directly (no fragmented chunks).",
+			"description": "Read clean, de-overlapped logical # Heading sections of a target document directly (returns allowed_roles & enforces caller_roles -> 403 if unauthorized).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"document_id": map[string]any{"type": "string"},
-					"heading":     map[string]any{"type": "string", "description": "Optional heading substring filter"},
+					"document_id":  map[string]any{"type": "string"},
+					"heading":      map[string]any{"type": "string", "description": "Optional heading substring filter"},
+					"caller_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 				"required": []string{"document_id"},
 			},
 		},
 		{
 			"name":        "list_documents",
-			"description": "List ingested knowledge base documents.",
+			"description": "List ingested knowledge base documents with their `allowed_roles` permissions.",
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"namespace": map[string]any{"type": "string"}},
+				"type": "object",
+				"properties": map[string]any{
+					"namespace":    map[string]any{"type": "string"},
+					"caller_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+			},
+		},
+		{
+			"name":        "update_document_permissions",
+			"description": "Update RBAC `allowed_roles` (and optional `category_path`) on an existing document immediately without re-chunking or re-embedding.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"document_id":   map[string]any{"type": "string"},
+					"allowed_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "e.g. ['*'] for public or ['admin', 'finance'] for restricted"},
+					"category_path": map[string]any{"type": "string"},
+				},
+				"required": []string{"document_id", "allowed_roles"},
+			},
+		},
+		{
+			"name":        "manage_role_policy",
+			"description": "List, upsert, or delete namespace RBAC role policies (allowed_prefixes, denied_prefixes, allow_web_search, max_context_tokens).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":             map[string]any{"type": "string", "description": "list | upsert | delete"},
+					"namespace":          map[string]any{"type": "string"},
+					"role":               map[string]any{"type": "string"},
+					"allowed_prefixes":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"denied_prefixes":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"allow_web_search":   map[string]any{"type": "boolean"},
+					"max_context_tokens": map[string]any{"type": "integer"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			"name":        "issue_scope_token",
+			"description": "Mint an HMAC-signed `rscope_...` token locked to a namespace and caller roles for untrusted browser/frontend clients.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"namespace":        map[string]any{"type": "string"},
+					"roles":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"allowed_prefixes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"denied_prefixes":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ttl_seconds":      map[string]any{"type": "integer"},
+				},
+				"required": []string{"roles"},
 			},
 		},
 		{
@@ -366,13 +425,14 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "search_chunks",
-			"description": "Run Hybrid Retrieval (pgvector Cosine + PostgreSQL FTS RRF) without LLM generation.",
+			"description": "Run RBAC-scoped Hybrid Retrieval (pgvector Cosine + PostgreSQL FTS RRF) without LLM generation.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":     map[string]any{"type": "string"},
-					"namespace": map[string]any{"type": "string"},
-					"top_k":     map[string]any{"type": "integer"},
+					"query":        map[string]any{"type": "string"},
+					"namespace":    map[string]any{"type": "string"},
+					"caller_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"top_k":        map[string]any{"type": "integer"},
 				},
 				"required": []string{"query"},
 			},
@@ -407,6 +467,7 @@ func toolDefinitions() []map[string]any {
 func resourceDefinitions() []map[string]any {
 	return []map[string]any{
 		{"uri": "rag://kb/entry-point", "name": "Knowledge Base Root Entry-Point TOC", "mimeType": "application/json"},
+		{"uri": "rag://guide/rbac", "name": "Document Permissions & RBAC Enforcement Guide", "mimeType": "text/markdown"},
 		{"uri": "rag://guide/ai", "name": "RAG Service AI Guide", "mimeType": "text/markdown"},
 		{"uri": "rag://guide/mcp", "name": "RAG Service MCP Guide", "mimeType": "text/markdown"},
 		{"uri": "rag://schema/sql", "name": "Supabase pgvector Schema (rag)", "mimeType": "text/sql"},
@@ -417,6 +478,18 @@ func (s *Server) handleResourceRead(ctx context.Context, req rpcRequest) rpcResp
 	var params struct{ URI string `json:"uri"` }
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}}
+	}
+	if params.URI == "rag://guide/rbac" {
+		guide := "# Document Permissions & RBAC Guide\n\n" +
+			"1. **Set `allowed_roles` on every sensitive document** (`ingest_document`, `ingest_file_ocr`, `sync_code_files`, or `update_document_permissions`). Default is `[\"*\"]` (public).\n" +
+			"2. **Always enforce `caller_roles`** when browsing TOC, searching index, reading sections, or calling `rag_query` on behalf of an end-user.\n" +
+			"3. **Use `manage_role_policy`** to restrict category branches (`allowed_prefixes` / `denied_prefixes`) and `allow_web_search` per role.\n" +
+			"4. **Use `issue_scope_token`** on your backend to mint `rscope_...` tokens for browser/mobile clients so users cannot spoof `caller_roles: [\"admin\"]`."
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"contents": []map[string]any{{"uri": params.URI, "mimeType": "text/markdown", "text": guide}}},
+		}
 	}
 	if params.URI == "rag://kb/entry-point" {
 		text, isErr := s.callAPI(ctx, http.MethodGet, "/api/v1/kb/toc?namespace=default", nil)
@@ -483,22 +556,79 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		_ = json.Unmarshal(params.Arguments, &args)
 		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents/ocr-preview", args)
 	case "list_documents":
-		var args struct{ Namespace string `json:"namespace"` }
+		var args struct {
+			Namespace   string   `json:"namespace"`
+			CallerRoles []string `json:"caller_roles"`
+		}
 		_ = json.Unmarshal(params.Arguments, &args)
 		path := "/api/v1/documents"
 		if args.Namespace != "" {
 			path += "?namespace=" + url.QueryEscape(args.Namespace)
 		}
-		text, isErr = s.callAPI(ctx, http.MethodGet, path, nil)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodGet, path, nil, args.CallerRoles)
+	case "update_document_permissions":
+		var args struct {
+			DocumentID   string   `json:"document_id"`
+			AllowedRoles []string `json:"allowed_roles"`
+			CategoryPath *string  `json:"category_path"`
+		}
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPatch, "/api/v1/documents/"+url.PathEscape(args.DocumentID)+"/permissions", map[string]any{
+			"allowed_roles": args.AllowedRoles,
+			"category_path": args.CategoryPath,
+		})
+	case "manage_role_policy":
+		var args struct {
+			Action           string   `json:"action"`
+			Namespace        string   `json:"namespace"`
+			Role             string   `json:"role"`
+			AllowedPrefixes  []string `json:"allowed_prefixes"`
+			DeniedPrefixes   []string `json:"denied_prefixes"`
+			AllowWebSearch   *bool    `json:"allow_web_search"`
+			MaxContextTokens int      `json:"max_context_tokens"`
+		}
+		_ = json.Unmarshal(params.Arguments, &args)
+		switch strings.ToLower(strings.TrimSpace(args.Action)) {
+		case "list":
+			p := "/api/v1/rbac/policies"
+			if args.Namespace != "" {
+				p += "?namespace=" + url.QueryEscape(args.Namespace)
+			}
+			text, isErr = s.callAPI(ctx, http.MethodGet, p, nil)
+		case "delete":
+			ns := args.Namespace
+			if ns == "" {
+				ns = "default"
+			}
+			text, isErr = s.callAPI(ctx, http.MethodDelete, "/api/v1/rbac/policies/"+url.PathEscape(ns)+"/"+url.PathEscape(args.Role), nil)
+		default:
+			allowWeb := true
+			if args.AllowWebSearch != nil {
+				allowWeb = *args.AllowWebSearch
+			}
+			text, isErr = s.callAPI(ctx, http.MethodPut, "/api/v1/rbac/policies", map[string]any{
+				"namespace":          args.Namespace,
+				"role":               args.Role,
+				"allowed_prefixes":   args.AllowedPrefixes,
+				"denied_prefixes":    args.DeniedPrefixes,
+				"allow_web_search":   allowWeb,
+				"max_context_tokens": args.MaxContextTokens,
+			})
+		}
+	case "issue_scope_token":
+		var args map[string]any
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/auth/scope-token", args)
 	case "delete_document":
 		var args struct{ DocumentID string `json:"document_id"` }
 		_ = json.Unmarshal(params.Arguments, &args)
 		text, isErr = s.callAPI(ctx, http.MethodDelete, "/api/v1/documents/"+url.PathEscape(args.DocumentID), nil)
 	case "browse_knowledge_toc":
 		var args struct {
-			Namespace string `json:"namespace"`
-			Path      string `json:"path"`
-			Limit     int    `json:"limit"`
+			Namespace   string   `json:"namespace"`
+			Path        string   `json:"path"`
+			CallerRoles []string `json:"caller_roles"`
+			Limit       int      `json:"limit"`
 		}
 		_ = json.Unmarshal(params.Arguments, &args)
 		q := url.Values{}
@@ -515,12 +645,13 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		if enc := q.Encode(); enc != "" {
 			path += "?" + enc
 		}
-		text, isErr = s.callAPI(ctx, http.MethodGet, path, nil)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodGet, path, nil, args.CallerRoles)
 	case "search_knowledge_index":
 		var args struct {
-			Query     string `json:"query"`
-			Namespace string `json:"namespace"`
-			Limit     int    `json:"limit"`
+			Query       string   `json:"query"`
+			Namespace   string   `json:"namespace"`
+			CallerRoles []string `json:"caller_roles"`
+			Limit       int      `json:"limit"`
 		}
 		_ = json.Unmarshal(params.Arguments, &args)
 		q := url.Values{}
@@ -531,18 +662,19 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		if args.Limit > 0 {
 			q.Set("limit", fmt.Sprintf("%d", args.Limit))
 		}
-		text, isErr = s.callAPI(ctx, http.MethodGet, "/api/v1/kb/index-search?"+q.Encode(), nil)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodGet, "/api/v1/kb/index-search?"+q.Encode(), nil, args.CallerRoles)
 	case "read_document_sections":
 		var args struct {
-			DocumentID string `json:"document_id"`
-			Heading    string `json:"heading"`
+			DocumentID  string   `json:"document_id"`
+			Heading     string   `json:"heading"`
+			CallerRoles []string `json:"caller_roles"`
 		}
 		_ = json.Unmarshal(params.Arguments, &args)
 		path := "/api/v1/documents/" + url.PathEscape(args.DocumentID) + "/sections"
 		if args.Heading != "" {
 			path += "?heading=" + url.QueryEscape(args.Heading)
 		}
-		text, isErr = s.callAPI(ctx, http.MethodGet, path, nil)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodGet, path, nil, args.CallerRoles)
 	case "search_chunks":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
@@ -570,6 +702,10 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 }
 
 func (s *Server) callAPI(ctx context.Context, method, path string, body any) (string, bool) {
+	return s.callAPIWithRoles(ctx, method, path, body, nil)
+}
+
+func (s *Server) callAPIWithRoles(ctx context.Context, method, path string, body any, callerRoles []string) (string, bool) {
 	var bodyReader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -591,6 +727,11 @@ func (s *Server) callAPI(ctx context.Context, method, path string, body any) (st
 	}
 	if apiKey != "" {
 		req.Header.Set("X-API-Key", apiKey)
+	}
+	if len(callerRoles) > 0 {
+		req.Header.Set("X-RAG-Roles", strings.Join(callerRoles, ","))
+	} else {
+		req.Header.Set("X-RAG-Admin", "true")
 	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {

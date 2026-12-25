@@ -156,12 +156,19 @@ type DocumentSection struct {
 	ChunkEnd      int    `json:"chunk_end"`
 }
 
+// UpdateDocumentPermissionsRequest updates RBAC allowed_roles (and optional category_path) without re-embedding.
+type UpdateDocumentPermissionsRequest struct {
+	AllowedRoles []string `json:"allowed_roles"`
+	CategoryPath *string  `json:"category_path,omitempty"`
+}
+
 // DocumentSectionsResponse returns clean logical sections for direct Agent/Tree-RAG reading.
 type DocumentSectionsResponse struct {
 	DocumentID   string            `json:"document_id"`
 	Title        string            `json:"title"`
 	Source       string            `json:"source,omitempty"`
 	CategoryPath string            `json:"category_path"`
+	AllowedRoles []string          `json:"allowed_roles,omitempty"`
 	Summary      string            `json:"summary,omitempty"`
 	TOCOutline   []string          `json:"toc_outline,omitempty"`
 	TotalTokens  int               `json:"total_tokens"`

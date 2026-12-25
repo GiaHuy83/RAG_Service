@@ -16,6 +16,7 @@ Standalone, stateless **Multi-AI RAG Microservice** in Go 1.22 backed by **Supab
 - `POST /api/v1/documents/upload` — Upload PDF / Image (`png`, `jpeg`, `webp`) / Text via `multipart/form-data` or JSON `data_base64` with 2-tier OCR (`ocr_mode`: `auto|force_ocr|native_only`) & Pre-OCR SHA-256 dedupe
 - `POST /api/v1/documents/sync` — Batch incremental source code sync for Coding Agents (`files[]` with symbol/line chunking)
 - `POST /api/v1/documents/ocr-preview` — Extract Markdown from PDF/Image without saving
+- `PATCH /api/v1/documents/{id}/permissions` — Update document `allowed_roles` (and optional `category_path`) without re-embedding
 - `POST /api/v1/auth/scope-token` — Issue HMAC-signed `rscope_` token for frontend RBAC enforcement
 - `GET/PUT/DELETE /api/v1/rbac/policies` — Manage per-role category prefix & web search policies
 - `GET /api/v1/documents` — List documents (`?namespace=...&search=...`)
