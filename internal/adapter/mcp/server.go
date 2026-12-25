@@ -698,11 +698,11 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 	case "search_chunks":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
-		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/rag/search", args)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodPost, "/api/v1/rag/search", args, extractStringSlice(args["caller_roles"]))
 	case "rag_query":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
-		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/rag/query", args)
+		text, isErr = s.callAPIWithRoles(ctx, http.MethodPost, "/api/v1/rag/query", args, extractStringSlice(args["caller_roles"]))
 	case "get_integration_guide":
 		data, err := os.ReadFile(s.cfg.GuidePath)
 		if err != nil {
@@ -719,6 +719,20 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		ID:      req.ID,
 		Result:  map[string]any{"content": []map[string]any{{"type": "text", "text": text}}, "isError": isErr},
 	}
+}
+
+func extractStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
 }
 
 func (s *Server) callAPI(ctx context.Context, method, path string, body any) (string, bool) {

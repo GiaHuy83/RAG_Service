@@ -425,7 +425,12 @@ func (s *Server) parseFileRequest(w http.ResponseWriter, r *http.Request) (domai
 			}
 		}
 		chunkSize, _ := strconv.Atoi(r.FormValue("chunk_size"))
-		chunkOverlap, _ := strconv.Atoi(r.FormValue("chunk_overlap"))
+		var chunkOverlap *int
+		if rawOverlap := strings.TrimSpace(r.FormValue("chunk_overlap")); rawOverlap != "" {
+			if v, err := strconv.Atoi(rawOverlap); err == nil {
+				chunkOverlap = &v
+			}
+		}
 		autoClassify := strings.EqualFold(strings.TrimSpace(r.FormValue("auto_classify")), "true") ||
 			strings.TrimSpace(r.FormValue("auto_classify")) == "1"
 		upsertBySource := strings.EqualFold(strings.TrimSpace(r.FormValue("upsert_by_source")), "true") ||
@@ -577,7 +582,10 @@ func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	sc, _, _ := scopeFromRequest(r)
+	sc, _, isToken := scopeFromRequest(r)
+	if !isToken && !sc.BypassRBAC && len(sc.CallerRoles) == 0 {
+		sc.CallerRoles = splitCSVParam(r.URL.Query().Get("caller_roles"))
+	}
 	chunks, err := s.svc.ListDocumentChunksScoped(r.Context(), id, sc)
 	if err != nil {
 		s.mapError(w, err)
@@ -592,7 +600,10 @@ func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListSections(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	heading := r.URL.Query().Get("heading")
-	sc, _, _ := scopeFromRequest(r)
+	sc, _, isToken := scopeFromRequest(r)
+	if !isToken && !sc.BypassRBAC && len(sc.CallerRoles) == 0 {
+		sc.CallerRoles = splitCSVParam(r.URL.Query().Get("caller_roles"))
+	}
 	resp, err := s.svc.ReadDocumentSectionsScoped(r.Context(), id, heading, sc)
 	if err != nil {
 		s.mapError(w, err)

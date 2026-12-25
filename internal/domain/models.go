@@ -66,7 +66,7 @@ type IngestDocumentRequest struct {
 	ContentType   string            `json:"content_type,omitempty"`
 	Content       string            `json:"content"`
 	ChunkSize     int               `json:"chunk_size,omitempty"`
-	ChunkOverlap  int               `json:"chunk_overlap,omitempty"`
+	ChunkOverlap  *int              `json:"chunk_overlap,omitempty"`
 	EmbedProvider string            `json:"embed_provider,omitempty"`
 	CategoryPath  string            `json:"category_path,omitempty"`
 	CrossPaths    []string          `json:"cross_paths,omitempty"`
@@ -182,6 +182,7 @@ type AccessScope struct {
 	DeniedPrefixes   []string `json:"denied_prefixes,omitempty"`
 	AllowWebSearch   *bool    `json:"allow_web_search,omitempty"`
 	MaxContextTokens int      `json:"max_context_tokens,omitempty"`
+	LockedNamespace  string   `json:"-"`
 	BypassRBAC       bool     `json:"-"`
 }
 
@@ -316,7 +317,7 @@ type IngestFileRequest struct {
 	ChatProvider  string            `json:"chat_provider,omitempty"`
 	EmbedProvider string            `json:"embed_provider,omitempty"`
 	ChunkSize     int               `json:"chunk_size,omitempty"`
-	ChunkOverlap  int               `json:"chunk_overlap,omitempty"`
+	ChunkOverlap  *int              `json:"chunk_overlap,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 
@@ -377,6 +378,6 @@ type IngestFromFileRequest struct {
 	ChatProvider   string            `json:"chat_provider,omitempty"`
 	EmbedProvider  string            `json:"embed_provider,omitempty"`
 	ChunkSize      int               `json:"chunk_size,omitempty"`
-	ChunkOverlap   int               `json:"chunk_overlap,omitempty"`
+	ChunkOverlap   *int              `json:"chunk_overlap,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 }

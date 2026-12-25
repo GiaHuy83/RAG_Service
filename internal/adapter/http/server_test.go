@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"rag-service/internal/adapter/ai"
+	"rag-service/internal/adapter/ai/openai"
 	"rag-service/internal/adapter/console"
 	httpserver "rag-service/internal/adapter/http"
 	"rag-service/internal/adapter/mcp"
@@ -554,4 +556,170 @@ func TestFileServiceIntegrationAndRBACOriginalDownload(t *testing.T) {
 			t.Fatalf("chunk_size=%d expected 400 (800 and 1200), got %d: %s", badSize, w.Code, w.Body.String())
 		}
 	}
+}
+
+func TestRBAC_MCPSearchQuery_CrossNamespace_RolePolicy_And_EdgeCases(t *testing.T) {
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	stub := &capturingAIProvider{reply: "Grounded answer."}
+	reg.Register(stub, true, false)
+
+	fc := &stubFileClient{
+		uploaded: map[string][]byte{
+			"file_secret_1": []byte("# Payroll\nExecutive compensation details."),
+		},
+	}
+	svc := service.NewRAGService(repo, reg, 800, 150, 5, nil).WithFileClient(fc)
+	apiSrv := httpserver.New(svc, []string{"rag-key"}, nil)
+	apiSrv.MountConsole(console.NewHandler(svc, []string{"rag-key"}, "http://localhost:8083", "rag"))
+	apiSrv.MountMCP(mcp.NewServer(mcp.Config{
+		BaseURL: "http://localhost:8083",
+		APIKey:  "rag-key",
+		APIKeys: []string{"rag-key"},
+	}, mcp.NewInProcessClient(apiSrv)))
+
+	// 1. Ingest restricted doc + public doc under denied prefix in namespace "corp"
+	finRes, err := svc.IngestFromFileService(context.Background(), domain.IngestFromFileRequest{
+		FileID:        "file_secret_1",
+		Namespace:     "corp",
+		Title:         "Executive Payroll 2026",
+		CategoryPath:  "finance/payroll",
+		AllowedRoles:  []string{"finance", "admin"},
+		EmbedProvider: "none",
+	})
+	if err != nil {
+		t.Fatalf("IngestFromFileService failed: %v", err)
+	}
+	secretDoc := finRes.Document
+
+	hrPublicDoc, err := svc.IngestDocument(context.Background(), domain.IngestDocumentRequest{
+		Namespace:     "corp",
+		Title:         "HR Internal Directory",
+		CategoryPath:  "hr/directory",
+		AllowedRoles:  []string{"*"},
+		EmbedProvider: "none",
+		Content:       "# Directory\nInternal phone extensions.",
+	})
+	if err != nil {
+		t.Fatalf("IngestDocument hrPublicDoc failed: %v", err)
+	}
+
+	// 2. MCP search_chunks & rag_query with caller_roles=["guest"] MUST enforce RBAC (no admin bypass)
+	for _, toolName := range []string{"search_chunks", "rag_query"} {
+		mcpCall, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": toolName,
+				"arguments": map[string]any{
+					"namespace":    "corp",
+					"query":        "Executive compensation Payroll",
+					"caller_roles": []string{"guest"},
+				},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(mcpCall))
+		req.Header.Set("X-API-Key", "rag-key")
+		rec := httptest.NewRecorder()
+		apiSrv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("MCP %s = %d: %s", toolName, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), secretDoc.ID) || strings.Contains(rec.Body.String(), "Executive compensation") {
+			t.Fatalf("MCP %s with caller_roles=[guest] leaked restricted doc: %s", toolName, rec.Body.String())
+		}
+	}
+
+	// 3. Scope token locked to "other-tenant" MUST get 403 on "corp" docs (/chunks, /sections, /original)
+	otherTokReq := `{"namespace":"other-tenant","roles":["finance","admin"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/scope-token", bytes.NewBufferString(otherTokReq))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec := httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	var otherTok domain.ScopeTokenResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &otherTok)
+
+	for _, path := range []string{
+		"/api/v1/documents/" + secretDoc.ID + "/chunks",
+		"/api/v1/documents/" + secretDoc.ID + "/sections",
+		"/api/v1/documents/" + secretDoc.ID + "/original",
+		"/api/v1/documents/" + hrPublicDoc.ID + "/chunks",
+		"/api/v1/documents/" + hrPublicDoc.ID + "/sections",
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "Bearer "+otherTok.Token)
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("cross-namespace GET %s = %d, want 403: %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. RolePolicy denied_prefixes MUST be enforced on /chunks and /sections
+	if err := svc.UpsertRolePolicy(context.Background(), domain.RolePolicy{
+		Namespace:       "corp",
+		Role:            "intern",
+		AllowedPrefixes: []string{"*"},
+		DeniedPrefixes:  []string{"hr"},
+		AllowWebSearch:  false,
+	}); err != nil {
+		t.Fatalf("UpsertRolePolicy failed: %v", err)
+	}
+	for _, path := range []string{
+		"/api/v1/documents/" + hrPublicDoc.ID + "/chunks",
+		"/api/v1/documents/" + hrPublicDoc.ID + "/sections",
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("X-API-Key", "rag-key")
+		r.Header.Set("X-RAG-Roles", "intern")
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("intern RolePolicy deny on GET %s = %d, want 403: %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	// 5. Explicit chunk_overlap: 0 is preserved, while omitted chunk_overlap uses default (150)
+	zeroBody := `{"namespace":"corp","title":"Zero Overlap","content":"Valid content for zero overlap.","chunk_size":800,"chunk_overlap":0,"embed_provider":"none"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/documents", bytes.NewBufferString(zeroBody))
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST zero overlap = %d: %s", rec.Code, rec.Body.String())
+	}
+	var zeroDoc domain.Document
+	_ = json.Unmarshal(rec.Body.Bytes(), &zeroDoc)
+	if zeroDoc.ChunkOverlap != 0 {
+		t.Fatalf("expected chunk_overlap=0, got %d", zeroDoc.ChunkOverlap)
+	}
+
+	// 6. Keyless openai_compat supports embedding (e.g. local Ollama)
+	ollama := openai.New(openai.Config{
+		ProviderName: "openai_compat",
+		BaseURL:      "http://localhost:11434/v1",
+		EmbedModel:   "nomic-embed-text",
+	}, nil)
+	if !ollama.SupportsEmbed() {
+		t.Fatalf("expected keyless openai_compat with embed_model to support embeddings")
+	}
+
+	// 7. Concurrent provider hot-reload (classifier & file_service) must be race-free under -race
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			b := `{"enabled":true,"config":{"base_url":"http://127.0.0.1:19999"}}`
+			r := httptest.NewRequest(http.MethodPut, "/console/api/providers/classifier", bytes.NewBufferString(b))
+			r.Header.Set("X-API-Key", "rag-key")
+			apiSrv.ServeHTTP(httptest.NewRecorder(), r)
+		}()
+		go func() {
+			defer wg.Done()
+			apiSrv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health", nil))
+		}()
+	}
+	wg.Wait()
 }

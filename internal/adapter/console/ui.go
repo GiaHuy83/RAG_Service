@@ -389,8 +389,8 @@ const consoleHTML = `<!DOCTYPE html>
         supportsEmbed: true,
         fields: [
           { key: "api_key", label: "Gemini API Key (AIza...)", secret: true },
-          { key: "chat_model", label: "Chat Model (vd: gemini-2.5-flash)", secret: false },
-          { key: "embed_model", label: "Embed Model (text-embedding-004)", secret: false },
+          { key: "chat_model", label: "Chat Model (vd: gemini-3.5-flash-lite)", secret: false },
+          { key: "embed_model", label: "Embed Model (vd: gemini-embedding-001)", secret: false },
           { key: "base_url", label: "Base URL", secret: false }
         ]
       },
@@ -431,6 +431,14 @@ const consoleHTML = `<!DOCTYPE html>
           { key: "api_key", label: "Tavily / Brave API Key (để trống nếu dùng DDG/Native)", secret: true }
         ]
       },
+      classifier: {
+        title: "External System-1 Classifier (Laya Sidecar)",
+        supportsEmbed: false,
+        fields: [
+          { key: "base_url", label: "Laya Base URL (vd: http://laya:8099)", secret: false },
+          { key: "api_key", label: "Classifier API Key (tuỳ chọn)", secret: true }
+        ]
+      },
       file_service: {
         title: "File Service Storage (qua API Gateway)",
         supportsEmbed: false,
@@ -444,6 +452,7 @@ const consoleHTML = `<!DOCTYPE html>
 
     let apiKey = sessionStorage.getItem("rag_api_key") || "";
     let overviewData = null;
+    let docsById = {};
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -595,46 +604,49 @@ const consoleHTML = `<!DOCTYPE html>
       try {
         const data = await apiFetch("/api/v1/documents");
         const tbody = document.getElementById("docs-tbody");
+        docsById = {};
         if (!data.items || !data.items.length) {
           tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px;">Chưa có tài liệu nào.</td></tr>';
           return;
         }
+        data.items.forEach(d => { docsById[d.id] = d; });
         tbody.innerHTML = data.items.map(d => {
           const roles = (d.allowed_roles && d.allowed_roles.length) ? d.allowed_roles : ["*"];
           const isPublic = roles.includes("*");
           const roleBadge = isPublic
             ? '<span class="badge">🌐 Công khai (*)</span>'
             : '<span class="badge" style="background:rgba(245,158,11,0.18);color:#fbbf24;">🔒 ' + escapeHTML(roles.join(", ")) + '</span>';
-          const rolesEsc = escapeHTML(roles.join(", "));
-          const catEsc = escapeHTML(d.category_path || "general");
           const secSig = (d.metadata && d.metadata.security_signals) ? d.metadata.security_signals : ((d.metadata && d.metadata.security_flag) || "");
           const secFlagBadge = (d.metadata && d.metadata.security_flag)
             ? ' <span class="badge" title="' + escapeHTML(secSig) + '" style="background:rgba(239,68,68,0.18);color:#fca5a5;cursor:help;">⚠️ Injection flag</span>'
             : '';
+          const idArg = escapeJSAttr(d.id);
           const origBtn = (d.metadata && d.metadata.file_id)
-            ? '<button class="btn-secondary btn-sm" onclick="openOriginalFile(\'' + d.id + '\')">Tải file gốc</button>'
+            ? '<button class="btn-secondary btn-sm" onclick="openOriginalFile(' + idArg + ')">Tải file gốc</button>'
             : '';
           return ` + "`" + `<tr>
-            <td class="mono">${d.id}</td>
+            <td class="mono">${escapeHTML(d.id)}</td>
             <td><strong>${escapeHTML(d.title)}</strong>${secFlagBadge}</td>
             <td class="mono">${escapeHTML(d.namespace)}</td>
             <td>${roleBadge}</td>
             <td>${d.chunk_count} chunks (${d.chunk_size}/${d.chunk_overlap})</td>
-            <td>${d.embed_provider || "FTS only"}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
+            <td>${escapeHTML(d.embed_provider || "FTS only")}${d.metadata && d.metadata.extraction_method ? ' <span class="badge" style="margin-left:4px">' + escapeHTML(d.metadata.extraction_method) + '</span>' : ''}</td>
             <td style="display:flex;gap:6px;flex-wrap:wrap">
               ${origBtn}
-              <button class="btn-secondary btn-sm" onclick="openPermModal('${d.id}','${escapeHTML(d.title)}','${rolesEsc}','${catEsc}')">Phân quyền</button>
-              <button class="btn-secondary btn-sm" onclick="inspectSections('${d.id}')">Đọc Sections</button>
-              <button class="btn-secondary btn-sm" onclick="inspectChunks('${d.id}','${escapeHTML(d.title)}')">Xem Chunks</button>
-              <button class="btn-danger btn-sm" onclick="deleteDoc('${d.id}')">Xóa</button>
+              <button class="btn-secondary btn-sm" onclick="openPermModal(${idArg})">Phân quyền</button>
+              <button class="btn-secondary btn-sm" onclick="inspectSections(${idArg})">Đọc Sections</button>
+              <button class="btn-secondary btn-sm" onclick="inspectChunks(${idArg})">Xem Chunks</button>
+              <button class="btn-danger btn-sm" onclick="deleteDoc(${idArg})">Xóa</button>
             </td>
           </tr>` + "`" + `;
         }).join("");
       } catch (e) { toast("Lỗi tải tài liệu: " + e.message); }
     }
 
-    async function inspectChunks(id, title) {
+    async function inspectChunks(id, fallbackTitle) {
       try {
+        const doc = docsById[id];
+        const title = (doc && doc.title) || fallbackTitle || id;
         const data = await apiFetch("/api/v1/documents/" + encodeURIComponent(id) + "/chunks");
         document.getElementById("chunks-title").textContent = "Chunks của: " + title + " (" + (data.items||[]).length + ")";
         document.getElementById("chunks-list").innerHTML = (data.items||[]).map(c =>
@@ -670,7 +682,11 @@ const consoleHTML = `<!DOCTYPE html>
       document.getElementById("ingest-modal").classList.remove("hidden");
     }
 
-    function openPermModal(id, title, rolesStr, catPath) {
+    function openPermModal(id, fallbackTitle, fallbackRoles, fallbackCat) {
+      const doc = docsById[id];
+      const title = (doc && doc.title) || fallbackTitle || id;
+      const rolesStr = (doc && doc.allowed_roles && doc.allowed_roles.length) ? doc.allowed_roles.join(", ") : (fallbackRoles || "*");
+      const catPath = (doc && doc.category_path) || fallbackCat || "general";
       document.getElementById("perm-doc-id").value = id;
       document.getElementById("perm-title").textContent = "Phân quyền: " + title;
       document.getElementById("perm-roles").value = rolesStr || "*";
@@ -709,7 +725,7 @@ const consoleHTML = `<!DOCTYPE html>
           <td class="mono">${escapeHTML((p.allowed_prefixes||[]).join(", "))}</td>
           <td class="mono">${escapeHTML((p.denied_prefixes||[]).join(", "))}</td>
           <td>${p.allow_web_search ? "Cho phép" : "Khoá"}</td>
-          <td><button class="btn-danger btn-sm" onclick="deleteRolePolicy('${escapeHTML(p.namespace)}','${escapeHTML(p.role)}')">Xóa</button></td>
+          <td><button class="btn-danger btn-sm" onclick="deleteRolePolicy(${escapeJSAttr(p.namespace)},${escapeJSAttr(p.role)})">Xóa</button></td>
         </tr>` + "`" + `).join("");
       } catch (e) { toast("Lỗi tải policies: " + e.message); }
     }
@@ -814,7 +830,8 @@ const consoleHTML = `<!DOCTYPE html>
         document.getElementById("in-size").focus();
         return;
       }
-      const chunkOverlapVal = Math.max(0, Math.min(300, parseInt(document.getElementById("in-overlap").value, 10) || 150));
+      const parsedOverlap = parseInt(document.getElementById("in-overlap").value, 10);
+      const chunkOverlapVal = Math.max(0, Math.min(300, isNaN(parsedOverlap) ? 150 : parsedOverlap));
       const btn = document.getElementById("btn-ingest");
       btn.disabled = true; btn.textContent = "Đang xử lý OCR / Chunking & Embedding...";
       try {
@@ -914,7 +931,7 @@ const consoleHTML = `<!DOCTYPE html>
     }
 
     async function saveProvider(name) {
-      const meta = PROVIDER_META[name];
+      const meta = PROVIDER_META[name] || { fields: [] };
       const enabled = document.getElementById("prov-" + name + "-enabled").checked;
       const defChat = document.getElementById("prov-" + name + "-defchat").checked;
       const embEl = document.getElementById("prov-" + name + "-defembed");
@@ -952,13 +969,13 @@ const consoleHTML = `<!DOCTYPE html>
         (data.breadcrumbs || []).forEach(seg => {
           acc = acc ? (acc + "/" + seg) : seg;
           const p = acc;
-          crumbs.push('<a href="#" style="color:var(--accent)" onclick="loadTOC(\'' + escapeHTML(p) + '\');return false;">' + escapeHTML(seg) + '</a>');
+          crumbs.push('<a href="#" style="color:var(--accent)" onclick="loadTOC(' + escapeJSAttr(p) + ');return false;">' + escapeHTML(seg) + '</a>');
         });
         document.getElementById("toc-breadcrumb").innerHTML = crumbs.join(" / ") + ' <span style="margin-left:8px">(' + (data.total_docs_in_subtree || 0) + ' tài liệu)</span>';
 
         const bEl = document.getElementById("toc-branches");
         bEl.innerHTML = (data.branches || []).map(b =>
-          '<button class="btn-secondary" onclick="loadTOC(\'' + escapeHTML(b.path) + '\')">📁 ' + escapeHTML(b.name) + ' <span class="badge" style="margin-left:6px">' + b.doc_count + '</span></button>'
+          '<button class="btn-secondary" onclick="loadTOC(' + escapeJSAttr(b.path) + ')">📁 ' + escapeHTML(b.name) + ' <span class="badge" style="margin-left:6px">' + b.doc_count + '</span></button>'
         ).join("") || '<span style="color:var(--muted);font-size:12px;">Không có nhánh con ở cấp này.</span>';
 
         renderTOCDocs(data.documents || []);
@@ -992,7 +1009,7 @@ const consoleHTML = `<!DOCTYPE html>
             '<div style="color:#cbd5e1;margin-top:4px;">' + escapeHTML(d.summary || "") + '</div>' +
             ((d.toc_outline && d.toc_outline.length) ? '<div style="color:var(--muted);font-size:11px;margin-top:4px;">Mục lục: ' + d.toc_outline.map(escapeHTML).join(" › ") + '</div>' : '') +
           '</div>' +
-          '<button class="btn-secondary btn-sm" style="white-space:nowrap" onclick="inspectSections(\'' + escapeHTML(d.id) + '\')">Đọc Sections</button>' +
+          '<button class="btn-secondary btn-sm" style="white-space:nowrap" onclick="inspectSections(' + escapeJSAttr(d.id) + ')">Đọc Sections</button>' +
         '</div>'
       ).join("");
     }
@@ -1016,6 +1033,10 @@ const consoleHTML = `<!DOCTYPE html>
         .replace(/"/g,"&quot;")
         .replace(/'/g,"&#39;")
         .replace(/\x60/g,"&#96;");
+    }
+
+    function escapeJSAttr(s) {
+      return escapeHTML(JSON.stringify(String(s || "")));
     }
 
     if (apiKey) { document.getElementById("login-key").value = apiKey; login(); }

@@ -262,8 +262,9 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 
 	// Optional: persist original binary file to Core Platform File Service (via API Gateway)
 	shouldStore := req.StoreOriginal == nil || *req.StoreOriginal
-	if shouldStore && meta["file_id"] == "" && s.fileClient != nil && s.fileClient.Enabled() {
-		ref, upErr := s.fileClient.Upload(ctx, req.Filename, extRes.ContentType, ns, data)
+	fc := s.getFileClient()
+	if shouldStore && meta["file_id"] == "" && fc != nil && fc.Enabled() {
+		ref, upErr := fc.Upload(ctx, req.Filename, extRes.ContentType, ns, data)
 		if upErr != nil {
 			s.logger.Warn("failed storing original file in file-service, continuing RAG ingest",
 				"filename", req.Filename, "err", upErr)
@@ -317,7 +318,8 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 // IngestFromFileService downloads an already-uploaded file from Core Platform File Service
 // (strictly via API_GATEWAY_BASE_URL), extracts Markdown/OCR, chunks, and links metadata.file_id.
 func (s *RAGService) IngestFromFileService(ctx context.Context, req domain.IngestFromFileRequest) (*domain.IngestFileResponse, error) {
-	if s.fileClient == nil || !s.fileClient.Enabled() {
+	fc := s.getFileClient()
+	if fc == nil || !fc.Enabled() {
 		return nil, fmt.Errorf("%w: file-service integration is not configured (set API_GATEWAY_BASE_URL and FILE_SERVICE_API_KEY)", domain.ErrInvalidInput)
 	}
 	fileID := strings.TrimSpace(req.FileID)
@@ -325,7 +327,7 @@ func (s *RAGService) IngestFromFileService(ctx context.Context, req domain.Inges
 		return nil, fmt.Errorf("%w: file_id is required", domain.ErrInvalidInput)
 	}
 
-	data, detectedCT, detectedName, err := s.fileClient.DownloadBytes(ctx, fileID, maxIngestFileBytes)
+	data, detectedCT, detectedName, err := fc.DownloadBytes(ctx, fileID, maxIngestFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -380,18 +382,22 @@ func (s *RAGService) IngestFromFileService(ctx context.Context, req domain.Inges
 // GetOriginalFileURL enforces RBAC on the document and returns a fresh signed download URL
 // from File Service for the original uploaded binary (PDF/image).
 func (s *RAGService) GetOriginalFileURL(ctx context.Context, docID string, callerRoles []string, overrideScope *domain.AccessScope) (*domain.FileDownloadRef, error) {
-	if s.fileClient == nil || !s.fileClient.Enabled() {
+	fc := s.getFileClient()
+	if fc == nil || !fc.Enabled() {
 		return nil, fmt.Errorf("%w: file-service integration is not configured", domain.ErrInvalidInput)
 	}
 	doc, err := s.repo.GetDocument(ctx, docID)
 	if err != nil {
 		return nil, err
 	}
+	if overrideScope != nil && !NamespaceAllowed(*overrideScope, doc.Namespace) {
+		return nil, domain.ErrForbiddenScope
+	}
 	scope, err := s.ResolveEffectiveScope(ctx, doc.Namespace, callerRoles, overrideScope)
 	if err != nil {
 		return nil, err
 	}
-	if !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
+	if !NamespaceAllowed(scope, doc.Namespace) || !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
 		return nil, domain.ErrForbiddenScope
 	}
 	fileID := ""
@@ -401,7 +407,7 @@ func (s *RAGService) GetOriginalFileURL(ctx context.Context, docID string, calle
 	if fileID == "" {
 		return nil, fmt.Errorf("%w: document %s has no linked original file in file-service", domain.ErrDocumentNotFound, docID)
 	}
-	return s.fileClient.GetDownloadURL(ctx, fileID)
+	return fc.GetDownloadURL(ctx, fileID)
 }
 
 func stripOuterMarkdownFence(s string) string {

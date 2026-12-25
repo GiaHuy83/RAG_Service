@@ -45,9 +45,16 @@ func New(cfg Config, httpClient *http.Client) *Adapter {
 	return &Adapter{cfg: cfg, httpClient: httpClient}
 }
 
-func (a *Adapter) Name() string        { return a.cfg.ProviderName }
-func (a *Adapter) SupportsEmbed() bool { return strings.TrimSpace(a.cfg.EmbedModel) != "" && a.cfg.APIKey != "" }
-func (a *Adapter) SupportsOCR() bool   { return strings.TrimSpace(a.cfg.APIKey) != "" }
+func (a *Adapter) Name() string { return a.cfg.ProviderName }
+func (a *Adapter) SupportsEmbed() bool {
+	if strings.TrimSpace(a.cfg.EmbedModel) == "" {
+		return false
+	}
+	return strings.TrimSpace(a.cfg.APIKey) != "" || a.cfg.ProviderName == "openai_compat"
+}
+func (a *Adapter) SupportsOCR() bool {
+	return strings.TrimSpace(a.cfg.APIKey) != "" || a.cfg.ProviderName == "openai_compat"
+}
 
 func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.ChatResult, error) {
 	model := req.Model
@@ -82,7 +89,9 @@ func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.Cha
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	if strings.TrimSpace(a.cfg.APIKey) != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	}
 
 	resp, err := a.httpClient.Do(httpReq)
 	if err != nil {
@@ -123,7 +132,9 @@ func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	if strings.TrimSpace(a.cfg.APIKey) != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	}
 
 	resp, err := a.httpClient.Do(httpReq)
 	if err != nil {
@@ -173,7 +184,9 @@ func (a *Adapter) EmbedBatch(ctx context.Context, texts []string) ([][]float32, 
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+		if strings.TrimSpace(a.cfg.APIKey) != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+		}
 
 		resp, err := a.httpClient.Do(httpReq)
 		if err != nil {
@@ -252,7 +265,9 @@ func (a *Adapter) ExtractDocumentMarkdown(ctx context.Context, req domain.OCRReq
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	if strings.TrimSpace(a.cfg.APIKey) != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	}
 
 	resp, err := a.httpClient.Do(httpReq)
 	if err != nil {
