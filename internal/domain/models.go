@@ -22,6 +22,8 @@ type Document struct {
 	CrossPaths    []string          `json:"cross_paths,omitempty"`
 	Summary       string            `json:"summary,omitempty"`
 	TOCOutline    []string          `json:"toc_outline,omitempty"`
+	SearchTokens  string            `json:"-"`
+	AllowedRoles  []string          `json:"allowed_roles,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
 	UpdatedAt     time.Time         `json:"updated_at"`
@@ -32,10 +34,16 @@ type Chunk struct {
 	ID            int64             `json:"id,omitempty"`
 	DocumentID    string            `json:"document_id"`
 	DocumentTitle string            `json:"document_title,omitempty"`
+	Source        string            `json:"source,omitempty"`
 	Namespace     string            `json:"namespace"`
 	ChunkIndex    int               `json:"chunk_index"`
 	Heading       string            `json:"heading,omitempty"`
+	Symbol        string            `json:"symbol,omitempty"`
+	LineStart     int               `json:"line_start,omitempty"`
+	LineEnd       int               `json:"line_end,omitempty"`
 	Content       string            `json:"content"`
+	SearchTokens  string            `json:"-"`
+	AllowedRoles  []string          `json:"allowed_roles,omitempty"`
 	TokenEstimate int               `json:"token_estimate"`
 	Embedding     []float32         `json:"-"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
@@ -63,9 +71,38 @@ type IngestDocumentRequest struct {
 	CategoryPath  string            `json:"category_path,omitempty"`
 	CrossPaths    []string          `json:"cross_paths,omitempty"`
 	Summary       string            `json:"summary,omitempty"`
-	AutoClassify  bool              `json:"auto_classify,omitempty"`
-	ChatProvider  string            `json:"chat_provider,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
+	AutoClassify   bool              `json:"auto_classify,omitempty"`
+	UpsertBySource bool              `json:"upsert_by_source,omitempty"`
+	AllowedRoles   []string          `json:"allowed_roles,omitempty"`
+	ChatProvider   string            `json:"chat_provider,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+}
+
+// SyncCodeFileItem represents one source file pushed by a Coding Agent for incremental sync.
+type SyncCodeFileItem struct {
+	Path         string `json:"path"`
+	Content      string `json:"content"`
+	ContentType  string `json:"content_type,omitempty"`
+	CategoryPath string `json:"category_path,omitempty"`
+}
+
+// SyncCodeFilesRequest is the payload for POST /api/v1/documents/sync.
+type SyncCodeFilesRequest struct {
+	Namespace     string             `json:"namespace,omitempty"`
+	Files         []SyncCodeFileItem `json:"files"`
+	EmbedProvider string             `json:"embed_provider,omitempty"`
+	AllowedRoles  []string           `json:"allowed_roles,omitempty"`
+	DeleteMissing bool               `json:"delete_missing,omitempty"`
+}
+
+// SyncCodeFilesResponse summarizes incremental code synchronization results.
+type SyncCodeFilesResponse struct {
+	Namespace        string   `json:"namespace"`
+	Ingested         int      `json:"ingested"`
+	Updated          int      `json:"updated"`
+	SkippedUnchanged int      `json:"skipped_unchanged"`
+	Deleted          int      `json:"deleted"`
+	DocumentIDs      []string `json:"document_ids"`
 }
 
 // DocumentIndexEntry is a lightweight metadata node used by the Hierarchical Tree TOC.
@@ -78,6 +115,8 @@ type DocumentIndexEntry struct {
 	CrossPaths   []string  `json:"cross_paths,omitempty"`
 	Summary      string    `json:"summary,omitempty"`
 	TOCOutline   []string  `json:"toc_outline,omitempty"`
+	SearchTokens string    `json:"-"`
+	AllowedRoles []string  `json:"allowed_roles,omitempty"`
 	ChunkCount   int       `json:"chunk_count"`
 	CharCount    int       `json:"char_count"`
 	IsCrossRef   bool      `json:"is_cross_ref,omitempty"`
@@ -108,6 +147,9 @@ type TOCNodeResponse struct {
 // DocumentSection represents a reconstructed logical section (de-overlapped chunks under a heading).
 type DocumentSection struct {
 	Heading       string `json:"heading"`
+	Symbol        string `json:"symbol,omitempty"`
+	LineStart     int    `json:"line_start,omitempty"`
+	LineEnd       int    `json:"line_end,omitempty"`
 	Content       string `json:"content"`
 	TokenEstimate int    `json:"token_estimate"`
 	ChunkStart    int    `json:"chunk_start"`
@@ -118,6 +160,7 @@ type DocumentSection struct {
 type DocumentSectionsResponse struct {
 	DocumentID   string            `json:"document_id"`
 	Title        string            `json:"title"`
+	Source       string            `json:"source,omitempty"`
 	CategoryPath string            `json:"category_path"`
 	Summary      string            `json:"summary,omitempty"`
 	TOCOutline   []string          `json:"toc_outline,omitempty"`
@@ -125,13 +168,53 @@ type DocumentSectionsResponse struct {
 	Sections     []DocumentSection `json:"sections"`
 }
 
+// AccessScope defines the resolved RBAC & category path guardrails for a caller.
+type AccessScope struct {
+	CallerRoles      []string `json:"caller_roles,omitempty"`
+	AllowedPrefixes  []string `json:"allowed_prefixes,omitempty"`
+	DeniedPrefixes   []string `json:"denied_prefixes,omitempty"`
+	AllowWebSearch   *bool    `json:"allow_web_search,omitempty"`
+	MaxContextTokens int      `json:"max_context_tokens,omitempty"`
+	BypassRBAC       bool     `json:"-"`
+}
+
+// RolePolicy configures namespace-scoped category & capability guardrails for a role.
+type RolePolicy struct {
+	Namespace        string    `json:"namespace"`
+	Role             string    `json:"role"`
+	AllowedPrefixes  []string  `json:"allowed_prefixes"`
+	DeniedPrefixes   []string  `json:"denied_prefixes"`
+	AllowWebSearch   bool      `json:"allow_web_search"`
+	MaxContextTokens int       `json:"max_context_tokens"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// ScopeTokenRequest issues an HMAC-signed rscope_ token for untrusted browser/app clients.
+type ScopeTokenRequest struct {
+	Namespace       string   `json:"namespace,omitempty"`
+	Roles           []string `json:"roles"`
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
+	DeniedPrefixes  []string `json:"denied_prefixes,omitempty"`
+	TTLSeconds      int      `json:"ttl_seconds,omitempty"`
+}
+
+// ScopeTokenResponse returns the signed scope token.
+type ScopeTokenResponse struct {
+	Token     string    `json:"token"`
+	Namespace string    `json:"namespace"`
+	Roles     []string  `json:"roles"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // SearchRequest is the payload for POST /api/v1/rag/search (retrieval-only).
 type SearchRequest struct {
-	Query         string  `json:"query"`
-	Namespace     string  `json:"namespace,omitempty"`
-	TopK          int     `json:"top_k,omitempty"`
-	MinScore      float64 `json:"min_score,omitempty"`
-	EmbedProvider string  `json:"embed_provider,omitempty"`
+	Query         string       `json:"query"`
+	Namespace     string       `json:"namespace,omitempty"`
+	TopK          int          `json:"top_k,omitempty"`
+	MinScore      float64      `json:"min_score,omitempty"`
+	EmbedProvider string       `json:"embed_provider,omitempty"`
+	CallerRoles   []string     `json:"caller_roles,omitempty"`
+	Scope         *AccessScope `json:"-"`
 }
 
 // ChatMessage represents a single turn in optional conversation history.
@@ -140,19 +223,33 @@ type ChatMessage struct {
 	Content string `json:"content"`
 }
 
+// WebCitation represents a live web search result cited alongside internal knowledge.
+type WebCitation struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+	Engine  string `json:"engine,omitempty"`
+}
+
 // QueryRequest is the payload for POST /api/v1/rag/query (full RAG: retrieve + generate).
 type QueryRequest struct {
 	Query             string        `json:"query"`
 	Namespace         string        `json:"namespace,omitempty"`
 	Provider          string        `json:"provider,omitempty"`           // gemini | openai | claude | openai_compat
 	Model             string        `json:"model,omitempty"`              // Optional model override
+	RouterModel       string        `json:"router_model,omitempty"`       // Optional lightweight model for Tree-Index routing
 	EmbedProvider     string        `json:"embed_provider,omitempty"`     // Optional embedding provider override
 	RetrievalStrategy string        `json:"retrieval_strategy,omitempty"` // "" | "hybrid" | "tree_index" | "auto"
+	WebSearchMode     string        `json:"web_search_mode,omitempty"`    // "" | "off" | "fallback" | "always"
+	WebMaxResults     int           `json:"web_max_results,omitempty"`
 	MaxContextTokens  int           `json:"max_context_tokens,omitempty"`
+	MaxHistoryTurns   int           `json:"max_history_turns,omitempty"`
 	TopK              int           `json:"top_k,omitempty"`
 	Temperature       *float64      `json:"temperature,omitempty"`
 	SystemPrompt      string        `json:"system_prompt,omitempty"`
 	History           []ChatMessage `json:"history,omitempty"`
+	CallerRoles       []string      `json:"caller_roles,omitempty"`
+	Scope             *AccessScope  `json:"-"`
 }
 
 // QueryResponse is returned by POST /api/v1/rag/query with grounded answer & citations.
@@ -165,6 +262,9 @@ type QueryResponse struct {
 	TreeTrace        []string         `json:"tree_trace,omitempty"`
 	ContextTokensEst int              `json:"context_tokens_est,omitempty"`
 	Citations        []RetrievedChunk `json:"citations"`
+	WebSearchUsed    bool             `json:"web_search_used,omitempty"`
+	WebCitations     []WebCitation    `json:"web_citations,omitempty"`
+	CacheHit         bool             `json:"cache_hit,omitempty"`
 	LatencyMs        int64            `json:"latency_ms"`
 }
 
@@ -199,8 +299,10 @@ type IngestFileRequest struct {
 	CategoryPath  string            `json:"category_path,omitempty"`
 	CrossPaths    []string          `json:"cross_paths,omitempty"`
 	Summary       string            `json:"summary,omitempty"`
-	AutoClassify  bool              `json:"auto_classify,omitempty"`
-	OCRMode       string            `json:"ocr_mode,omitempty"` // auto (default) | force_ocr | native_only
+	AutoClassify   bool              `json:"auto_classify,omitempty"`
+	UpsertBySource bool              `json:"upsert_by_source,omitempty"`
+	AllowedRoles   []string          `json:"allowed_roles,omitempty"`
+	OCRMode        string            `json:"ocr_mode,omitempty"` // auto (default) | force_ocr | native_only
 	OCRProvider   string            `json:"ocr_provider,omitempty"`
 	ChatProvider  string            `json:"chat_provider,omitempty"`
 	EmbedProvider string            `json:"embed_provider,omitempty"`

@@ -4,16 +4,19 @@ import "context"
 
 // ChatRequest is the provider-agnostic LLM completion input.
 type ChatRequest struct {
-	Model        string
-	SystemPrompt string
-	Messages     []ChatMessage
-	Temperature  float64
+	Model              string
+	SystemPrompt       string
+	Messages           []ChatMessage
+	Temperature        float64
+	MaxTokens          int
+	EnableWebGrounding bool
 }
 
 // ChatResult is the provider-agnostic LLM response.
 type ChatResult struct {
-	Content string
-	Model   string
+	Content      string
+	Model        string
+	WebCitations []WebCitation
 }
 
 // OCRRequest sends raw PDF or image bytes to a multimodal Vision AI provider to extract clean Markdown.
@@ -47,9 +50,12 @@ type RAGRepository interface {
 	Ping(ctx context.Context) error
 
 	SaveDocumentWithChunks(ctx context.Context, doc *Document, chunks []Chunk) error
+	UpsertDocumentWithChunks(ctx context.Context, doc *Document, chunks []Chunk) error
 	GetDocument(ctx context.Context, id string) (*Document, error)
+	GetDocumentBySource(ctx context.Context, namespace, source string) (*Document, error)
 	ListDocuments(ctx context.Context, namespace, search string, limit, offset int) ([]*Document, int64, error)
 	ListDocumentChunks(ctx context.Context, documentID string) ([]Chunk, error)
+	ListChunksByDocuments(ctx context.Context, documentIDs []string) (map[string][]Chunk, error)
 	DeleteDocument(ctx context.Context, id string) error
 	GetStats(ctx context.Context) (*RAGStats, error)
 
@@ -60,9 +66,32 @@ type RAGRepository interface {
 	// HybridSearch performs pgvector cosine similarity + PostgreSQL tsvector full-text search
 	// merged with Reciprocal Rank Fusion (RRF). If queryEmbedding is nil/empty, runs keyword FTS.
 	HybridSearch(ctx context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]RetrievedChunk, error)
+	HybridSearchScoped(ctx context.Context, namespace, queryText string, queryEmbedding []float32, topK int, scope AccessScope) ([]RetrievedChunk, error)
+
+	// RBAC Role Policies
+	UpsertRolePolicy(ctx context.Context, policy RolePolicy) error
+	ListRolePolicies(ctx context.Context, namespace string) ([]RolePolicy, error)
+	DeleteRolePolicy(ctx context.Context, namespace, role string) error
 
 	// Dynamic AI Provider Configs
 	UpsertProviderConfig(ctx context.Context, rec ProviderConfigRecord) error
 	GetProviderConfig(ctx context.Context, provider string) (*ProviderConfigRecord, error)
 	ListProviderConfigs(ctx context.Context) ([]ProviderConfigRecord, error)
+}
+
+// BatchEmbedder is an optional extension implemented by AIProviders supporting batch embeddings.
+type BatchEmbedder interface {
+	EmbedBatch(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+// WebSearchProvider retrieves live web snippets for hybrid internal+web RAG queries.
+type WebSearchProvider interface {
+	Name() string
+	Search(ctx context.Context, query string, maxResults int) ([]WebCitation, error)
+}
+
+// DecisionClassifier routes queries to document IDs using a specialized System-1 classifier (e.g., Laya HTTP).
+type DecisionClassifier interface {
+	Name() string
+	SelectDocuments(ctx context.Context, query string, entries []DocumentIndexEntry, topK int) ([]string, float64, error)
 }

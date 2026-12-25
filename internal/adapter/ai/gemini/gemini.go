@@ -67,11 +67,18 @@ func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.Cha
 		})
 	}
 
+	genCfg := map[string]any{
+		"temperature": req.Temperature,
+	}
+	if req.MaxTokens > 0 {
+		genCfg["maxOutputTokens"] = req.MaxTokens
+	}
 	payload := map[string]any{
-		"contents": contents,
-		"generationConfig": map[string]any{
-			"temperature": req.Temperature,
-		},
+		"contents":         contents,
+		"generationConfig": genCfg,
+	}
+	if req.EnableWebGrounding {
+		payload["tools"] = []map[string]any{{"google_search": map[string]any{}}}
 	}
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		payload["systemInstruction"] = map[string]any{
@@ -105,6 +112,14 @@ func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.Cha
 					Text string `json:"text"`
 				} `json:"parts"`
 			} `json:"content"`
+			GroundingMetadata *struct {
+				GroundingChunks []struct {
+					Web *struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
 		} `json:"candidates"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
@@ -118,7 +133,19 @@ func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.Cha
 	for _, p := range parsed.Candidates[0].Content.Parts {
 		sb.WriteString(p.Text)
 	}
-	return &domain.ChatResult{Content: sb.String(), Model: model}, nil
+	var webCites []domain.WebCitation
+	if gm := parsed.Candidates[0].GroundingMetadata; gm != nil {
+		for _, gc := range gm.GroundingChunks {
+			if gc.Web != nil && gc.Web.URI != "" {
+				webCites = append(webCites, domain.WebCitation{
+					Title:  gc.Web.Title,
+					URL:    gc.Web.URI,
+					Engine: "gemini_google_search",
+				})
+			}
+		}
+	}
+	return &domain.ChatResult{Content: sb.String(), Model: model, WebCitations: webCites}, nil
 }
 
 func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
@@ -157,6 +184,59 @@ func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, fmt.Errorf("%w: gemini embed returned invalid vector", domain.ErrProviderFailure)
 	}
 	return parsed.Embedding.Values, nil
+}
+
+// EmbedBatch implements domain.BatchEmbedder using Gemini :batchEmbedContents (up to 32 items per HTTP call).
+func (a *Adapter) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	const batchSize = 32
+	out := make([][]float32, len(texts))
+	for start := 0; start < len(texts); start += batchSize {
+		end := start + batchSize
+		if end > len(texts) {
+			end = len(texts)
+		}
+		reqs := make([]map[string]any, 0, end-start)
+		for _, t := range texts[start:end] {
+			reqs = append(reqs, map[string]any{
+				"model": "models/" + a.cfg.EmbedModel,
+				"content": map[string]any{
+					"parts": []map[string]string{{"text": t}},
+				},
+				"outputDimensionality": domain.EmbeddingDimension,
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{"requests": reqs})
+		endpoint := fmt.Sprintf("%s/v1beta/models/%s:batchEmbedContents?key=%s", a.cfg.BaseURL, a.cfg.EmbedModel, a.cfg.APIKey)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := a.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, fmt.Errorf("%w: gemini batch embed error: %v", domain.ErrProviderFailure, err)
+		}
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("%w: gemini batch embed HTTP %d: %s", domain.ErrProviderFailure, resp.StatusCode, string(respBytes))
+		}
+		var parsed struct {
+			Embeddings []struct {
+				Values []float32 `json:"values"`
+			} `json:"embeddings"`
+		}
+		if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Embeddings) != end-start {
+			return nil, fmt.Errorf("%w: gemini batch embed returned mismatched vectors", domain.ErrProviderFailure)
+		}
+		for i, emb := range parsed.Embeddings {
+			out[start+i] = emb.Values
+		}
+	}
+	return out, nil
 }
 
 func (a *Adapter) ExtractDocumentMarkdown(ctx context.Context, req domain.OCRRequest) (*domain.OCRResult, error) {

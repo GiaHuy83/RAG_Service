@@ -19,6 +19,7 @@ type Store struct {
 	chunks          map[string][]domain.Chunk // document_id -> chunks
 	nextChunkID     int64
 	providerConfigs map[string]domain.ProviderConfigRecord
+	rolePolicies    map[string]domain.RolePolicy // "ns|role" -> policy
 }
 
 func New() *Store {
@@ -26,6 +27,7 @@ func New() *Store {
 		docs:            make(map[string]*domain.Document),
 		chunks:          make(map[string][]domain.Chunk),
 		providerConfigs: make(map[string]domain.ProviderConfigRecord),
+		rolePolicies:    make(map[string]domain.RolePolicy),
 	}
 }
 
@@ -44,6 +46,10 @@ func cloneDoc(d *domain.Document) *domain.Document {
 	cp := *d
 	cp.CrossPaths = cloneStringSlice(d.CrossPaths)
 	cp.TOCOutline = cloneStringSlice(d.TOCOutline)
+	cp.AllowedRoles = cloneStringSlice(d.AllowedRoles)
+	if len(cp.AllowedRoles) == 0 {
+		cp.AllowedRoles = []string{"*"}
+	}
 	if len(d.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(d.Metadata))
 		for k, v := range d.Metadata {
@@ -59,6 +65,9 @@ func (s *Store) SaveDocumentWithChunks(_ context.Context, doc *domain.Document, 
 	if strings.TrimSpace(doc.CategoryPath) == "" {
 		doc.CategoryPath = "general"
 	}
+	if len(doc.AllowedRoles) == 0 {
+		doc.AllowedRoles = []string{"*"}
+	}
 	s.docs[doc.ID] = cloneDoc(doc)
 	stored := make([]domain.Chunk, len(chunks))
 	for i, c := range chunks {
@@ -66,12 +75,41 @@ func (s *Store) SaveDocumentWithChunks(_ context.Context, doc *domain.Document, 
 		c.ID = s.nextChunkID
 		c.DocumentID = doc.ID
 		c.DocumentTitle = doc.Title
+		c.Source = doc.Source
 		c.Namespace = doc.Namespace
+		if len(c.AllowedRoles) == 0 {
+			c.AllowedRoles = cloneStringSlice(doc.AllowedRoles)
+		}
 		c.CreatedAt = time.Now().UTC()
 		stored[i] = c
 	}
 	s.chunks[doc.ID] = stored
 	return nil
+}
+
+func (s *Store) UpsertDocumentWithChunks(ctx context.Context, doc *domain.Document, chunks []domain.Chunk) error {
+	return s.SaveDocumentWithChunks(ctx, doc, chunks)
+}
+
+func (s *Store) GetDocumentBySource(_ context.Context, namespace, source string) (*domain.Document, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	var best *domain.Document
+	for _, d := range s.docs {
+		if d.Namespace == ns && d.Source == source {
+			if best == nil || d.UpdatedAt.After(best.UpdatedAt) {
+				best = d
+			}
+		}
+	}
+	if best == nil {
+		return nil, domain.ErrDocumentNotFound
+	}
+	return cloneDoc(best), nil
 }
 
 func (s *Store) GetDocument(_ context.Context, id string) (*domain.Document, error) {
@@ -123,6 +161,22 @@ func (s *Store) ListDocumentChunks(_ context.Context, documentID string) ([]doma
 	list := s.chunks[documentID]
 	out := make([]domain.Chunk, len(list))
 	copy(out, list)
+	return out, nil
+}
+
+func (s *Store) ListChunksByDocuments(_ context.Context, documentIDs []string) (map[string][]domain.Chunk, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]domain.Chunk, len(documentIDs))
+	for _, id := range documentIDs {
+		list := s.chunks[id]
+		if len(list) == 0 {
+			continue
+		}
+		cp := make([]domain.Chunk, len(list))
+		copy(cp, list)
+		out[id] = cp
+	}
 	return out, nil
 }
 
@@ -182,6 +236,8 @@ func toIndexEntry(d *domain.Document, isCrossRef bool) domain.DocumentIndexEntry
 		CrossPaths:   cloneStringSlice(d.CrossPaths),
 		Summary:      d.Summary,
 		TOCOutline:   cloneStringSlice(d.TOCOutline),
+		SearchTokens: d.SearchTokens,
+		AllowedRoles: cloneStringSlice(d.AllowedRoles),
 		ChunkCount:   d.ChunkCount,
 		CharCount:    d.CharCount,
 		IsCrossRef:   isCrossRef,
@@ -256,9 +312,9 @@ func (s *Store) SearchDocumentIndex(_ context.Context, namespace, query string, 
 		if d.Namespace != ns {
 			continue
 		}
-		titleLower := strings.ToLower(d.Title)
+		titleLower := strings.ToLower(d.Title + " " + d.Source)
 		catLower := strings.ToLower(d.CategoryPath + " " + strings.Join(d.CrossPaths, " "))
-		tocLower := strings.ToLower(strings.Join(d.TOCOutline, " "))
+		tocLower := strings.ToLower(strings.Join(d.TOCOutline, " ") + " " + d.SearchTokens)
 		sumLower := strings.ToLower(d.Summary)
 
 		score := 0.0
@@ -298,7 +354,60 @@ func (s *Store) SearchDocumentIndex(_ context.Context, namespace, query string, 
 	return results, nil
 }
 
-func (s *Store) HybridSearch(_ context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]domain.RetrievedChunk, error) {
+func (s *Store) HybridSearch(ctx context.Context, namespace, queryText string, queryEmbedding []float32, topK int) ([]domain.RetrievedChunk, error) {
+	return s.HybridSearchScoped(ctx, namespace, queryText, queryEmbedding, topK, domain.AccessScope{BypassRBAC: true})
+}
+
+func memRoleAllowed(docRoles []string, scope domain.AccessScope, catPath string) bool {
+	if scope.BypassRBAC {
+		return true
+	}
+	roleMatched := false
+	if len(docRoles) == 0 {
+		roleMatched = true
+	} else {
+		for _, dr := range docRoles {
+			if dr == "*" {
+				roleMatched = true
+				break
+			}
+			for _, cr := range scope.CallerRoles {
+				if strings.EqualFold(dr, cr) {
+					roleMatched = true
+					break
+				}
+			}
+			if roleMatched {
+				break
+			}
+		}
+	}
+	if !roleMatched {
+		return false
+	}
+	c := strings.Trim(strings.ToLower(strings.TrimSpace(catPath)), "/")
+	if c == "" {
+		c = "general"
+	}
+	for _, dp := range scope.DeniedPrefixes {
+		d := strings.Trim(strings.ToLower(strings.TrimSpace(dp)), "/")
+		if d != "" && (c == d || strings.HasPrefix(c, d+"/")) {
+			return false
+		}
+	}
+	if len(scope.AllowedPrefixes) == 0 {
+		return true
+	}
+	for _, ap := range scope.AllowedPrefixes {
+		a := strings.Trim(strings.ToLower(strings.TrimSpace(ap)), "/")
+		if a == "*" || a == "" || c == a || strings.HasPrefix(c, a+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) HybridSearchScoped(_ context.Context, namespace, queryText string, queryEmbedding []float32, topK int, scope domain.AccessScope) ([]domain.RetrievedChunk, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if topK <= 0 {
@@ -310,9 +419,22 @@ func (s *Store) HybridSearch(_ context.Context, namespace, queryText string, que
 	}
 
 	var all []domain.Chunk
-	for _, list := range s.chunks {
+	for docID, list := range s.chunks {
+		doc := s.docs[docID]
+		catPath := "general"
+		var docRoles []string
+		if doc != nil {
+			catPath = doc.CategoryPath
+			docRoles = doc.AllowedRoles
+		}
+		if !memRoleAllowed(docRoles, scope, catPath) {
+			continue
+		}
 		for _, c := range list {
 			if c.Namespace == ns {
+				if len(c.AllowedRoles) > 0 && !memRoleAllowed(c.AllowedRoles, scope, catPath) {
+					continue
+				}
 				all = append(all, c)
 			}
 		}
@@ -330,7 +452,7 @@ func (s *Store) HybridSearch(_ context.Context, namespace, queryText string, que
 		if len(queryEmbedding) > 0 && len(c.Embedding) == len(queryEmbedding) {
 			vs = cosineSimilarity(queryEmbedding, c.Embedding)
 		}
-		ks := keywordScore(strings.ToLower(c.Heading+" "+c.Content), tokens)
+		ks := keywordScore(strings.ToLower(c.Heading+" "+c.Symbol+" "+c.SearchTokens+" "+c.Content), tokens)
 		if vs > 0 || ks > 0 {
 			items = append(items, scored{chunk: c, vscore: vs, kscore: ks})
 		}
@@ -471,4 +593,48 @@ func keywordScore(text string, tokens []string) float64 {
 		}
 	}
 	return float64(hits) / float64(len(tokens))
+}
+
+func (s *Store) UpsertRolePolicy(_ context.Context, policy domain.RolePolicy) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ns := strings.TrimSpace(policy.Namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	role := strings.ToLower(strings.TrimSpace(policy.Role))
+	policy.Namespace = ns
+	policy.Role = role
+	policy.UpdatedAt = time.Now().UTC()
+	if len(policy.AllowedPrefixes) == 0 {
+		policy.AllowedPrefixes = []string{"*"}
+	}
+	s.rolePolicies[ns+"|"+role] = policy
+	return nil
+}
+
+func (s *Store) ListRolePolicies(_ context.Context, namespace string) ([]domain.RolePolicy, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ns := strings.TrimSpace(namespace)
+	var out []domain.RolePolicy
+	for _, p := range s.rolePolicies {
+		if ns != "" && p.Namespace != ns {
+			continue
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Role < out[j].Role })
+	return out, nil
+}
+
+func (s *Store) DeleteRolePolicy(_ context.Context, namespace, role string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	delete(s.rolePolicies, ns+"|"+strings.ToLower(strings.TrimSpace(role)))
+	return nil
 }

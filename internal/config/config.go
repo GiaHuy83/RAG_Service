@@ -24,9 +24,18 @@ type Config struct {
 	DBMaxIdle     int
 	DBAutoMigrate bool
 
-	DefaultChunkSize    int
-	DefaultChunkOverlap int
-	DefaultTopK         int
+	DefaultChunkSize       int
+	DefaultChunkOverlap    int
+	DefaultTopK            int
+	DefaultRouterModel     string
+	DefaultMaxCtxTokens    int
+	ScopeSigningSecret     string
+	WebSearchProvider      string
+	TavilyAPIKey           string
+	BraveSearchAPIKey      string
+	ClassifierProvider     string
+	LayaBaseURL            string
+	LayaAPIKey             string
 
 	Gemini       ProviderEnv
 	OpenAI       ProviderEnv
@@ -57,6 +66,15 @@ func Load() (*Config, error) {
 		DefaultChunkSize:    getEnvInt("DEFAULT_CHUNK_SIZE", 800),
 		DefaultChunkOverlap: getEnvInt("DEFAULT_CHUNK_OVERLAP", 150),
 		DefaultTopK:         getEnvInt("DEFAULT_TOP_K", 5),
+		DefaultRouterModel:  os.Getenv("DEFAULT_ROUTER_MODEL"),
+		DefaultMaxCtxTokens: getEnvInt("DEFAULT_MAX_CONTEXT_TOKENS", 2200),
+		ScopeSigningSecret:  os.Getenv("SCOPE_SIGNING_SECRET"),
+		WebSearchProvider:   getEnv("WEB_SEARCH_PROVIDER", "auto"),
+		TavilyAPIKey:        os.Getenv("TAVILY_API_KEY"),
+		BraveSearchAPIKey:   os.Getenv("BRAVE_SEARCH_API_KEY"),
+		ClassifierProvider:  os.Getenv("CLASSIFIER_PROVIDER"),
+		LayaBaseURL:         os.Getenv("LAYA_BASE_URL"),
+		LayaAPIKey:          os.Getenv("LAYA_API_KEY"),
 
 		Gemini: ProviderEnv{
 			Enabled:    getEnvBool("GEMINI_ENABLED", false),

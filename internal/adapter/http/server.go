@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -16,38 +17,65 @@ import (
 
 const maxBodyBytes = 10 << 20 // 10 MiB for document ingestion
 
+type ctxKey string
+
+const (
+	ctxScopeKey   ctxKey = "rag_scope"
+	ctxLockedNS   ctxKey = "rag_locked_ns"
+	ctxScopeToken ctxKey = "rag_is_scope_token"
+)
+
 type Server struct {
-	svc     *service.RAGService
-	apiKeys []string
-	logger  *slog.Logger
-	mux     *http.ServeMux
+	svc         *service.RAGService
+	apiKeys     []string
+	scopeSecret string
+	logger      *slog.Logger
+	mux         *http.ServeMux
 }
 
 func New(svc *service.RAGService, apiKeys []string, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	secret := ""
+	if len(apiKeys) > 0 {
+		secret = apiKeys[0]
+	}
 	s := &Server{
-		svc:     svc,
-		apiKeys: apiKeys,
-		logger:  logger,
-		mux:     http.NewServeMux(),
+		svc:         svc,
+		apiKeys:     apiKeys,
+		scopeSecret: secret,
+		logger:      logger,
+		mux:         http.NewServeMux(),
 	}
 
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.Handle("POST /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleIngestDocument)))
 	s.mux.Handle("POST /api/v1/documents/upload", s.requireAPIKey(http.HandlerFunc(s.handleUploadDocument)))
+	s.mux.Handle("POST /api/v1/documents/sync", s.requireAPIKey(http.HandlerFunc(s.handleSyncCodeFiles)))
 	s.mux.Handle("POST /api/v1/documents/ocr-preview", s.requireAPIKey(http.HandlerFunc(s.handleOCRPreview)))
-	s.mux.Handle("GET /api/v1/documents", s.requireAPIKey(http.HandlerFunc(s.handleListDocuments)))
-	s.mux.Handle("GET /api/v1/documents/{id}/chunks", s.requireAPIKey(http.HandlerFunc(s.handleListChunks)))
-	s.mux.Handle("GET /api/v1/documents/{id}/sections", s.requireAPIKey(http.HandlerFunc(s.handleListSections)))
 	s.mux.Handle("DELETE /api/v1/documents/{id}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteDocument)))
-	s.mux.Handle("GET /api/v1/kb/toc", s.requireAPIKey(http.HandlerFunc(s.handleKBTOC)))
-	s.mux.Handle("GET /api/v1/kb/index-search", s.requireAPIKey(http.HandlerFunc(s.handleKBIndexSearch)))
-	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKey(http.HandlerFunc(s.handleSearch)))
-	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKey(http.HandlerFunc(s.handleQuery)))
+
+	s.mux.Handle("POST /api/v1/auth/scope-token", s.requireAPIKey(http.HandlerFunc(s.handleIssueScopeToken)))
+	s.mux.Handle("GET /api/v1/rbac/policies", s.requireAPIKey(http.HandlerFunc(s.handleListRolePolicies)))
+	s.mux.Handle("PUT /api/v1/rbac/policies", s.requireAPIKey(http.HandlerFunc(s.handleUpsertRolePolicy)))
+	s.mux.Handle("DELETE /api/v1/rbac/policies/{namespace}/{role}", s.requireAPIKey(http.HandlerFunc(s.handleDeleteRolePolicy)))
+
+	s.mux.Handle("GET /api/v1/documents", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleListDocuments)))
+	s.mux.Handle("GET /api/v1/documents/{id}/chunks", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleListChunks)))
+	s.mux.Handle("GET /api/v1/documents/{id}/sections", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleListSections)))
+	s.mux.Handle("GET /api/v1/kb/toc", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleKBTOC)))
+	s.mux.Handle("GET /api/v1/kb/index-search", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleKBIndexSearch)))
+	s.mux.Handle("POST /api/v1/rag/search", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleSearch)))
+	s.mux.Handle("POST /api/v1/rag/query", s.requireAPIKeyOrScope(http.HandlerFunc(s.handleQuery)))
 
 	return s
+}
+
+func (s *Server) SetScopeSecret(secret string) {
+	if strings.TrimSpace(secret) != "" {
+		s.scopeSecret = strings.TrimSpace(secret)
+	}
 }
 
 func (s *Server) MountMCP(handler http.Handler) {
@@ -81,6 +109,54 @@ func (s *Server) requireAPIKey(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) requireAPIKeyOrScope(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if provided := strings.TrimSpace(r.Header.Get("X-API-Key")); provided != "" && s.validAPIKey(provided) {
+			var scope domain.AccessScope
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-RAG-Admin")), "true") {
+				scope.BypassRBAC = true
+			} else if rawRoles := strings.TrimSpace(r.Header.Get("X-RAG-Roles")); rawRoles != "" {
+				for _, p := range strings.Split(rawRoles, ",") {
+					if tp := strings.TrimSpace(p); tp != "" {
+						scope.CallerRoles = append(scope.CallerRoles, tp)
+					}
+				}
+			}
+			ctx := context.WithValue(r.Context(), ctxScopeKey, scope)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
+		scopeTok := strings.TrimSpace(r.Header.Get("X-RAG-Scope-Token"))
+		if scopeTok == "" {
+			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer rscope_") {
+				scopeTok = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			}
+		}
+		if scopeTok != "" {
+			sc, ns, err := service.VerifyScopeToken(scopeTok, s.scopeSecret)
+			if err != nil {
+				writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+				return
+			}
+			ctx := context.WithValue(r.Context(), ctxScopeKey, *sc)
+			ctx = context.WithValue(ctx, ctxLockedNS, ns)
+			ctx = context.WithValue(ctx, ctxScopeToken, true)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid X-API-Key or scope token")
+	})
+}
+
+func scopeFromRequest(r *http.Request) (domain.AccessScope, string, bool) {
+	sc, _ := r.Context().Value(ctxScopeKey).(domain.AccessScope)
+	lockedNS, _ := r.Context().Value(ctxLockedNS).(string)
+	isToken, _ := r.Context().Value(ctxScopeToken).(bool)
+	return sc, lockedNS, isToken
+}
+
 func (s *Server) validAPIKey(provided string) bool {
 	pb := []byte(provided)
 	for _, k := range s.apiKeys {
@@ -102,6 +178,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"providers":     s.svc.ActiveProviders(),
 		"default_chat":  defChat,
 		"default_embed": defEmbed,
+		"web_search":    s.svc.ActiveWebSearchEngine(),
 	})
 }
 
@@ -193,19 +270,31 @@ func (s *Server) parseFileRequest(w http.ResponseWriter, r *http.Request) (domai
 		chunkOverlap, _ := strconv.Atoi(r.FormValue("chunk_overlap"))
 		autoClassify := strings.EqualFold(strings.TrimSpace(r.FormValue("auto_classify")), "true") ||
 			strings.TrimSpace(r.FormValue("auto_classify")) == "1"
+		upsertBySource := strings.EqualFold(strings.TrimSpace(r.FormValue("upsert_by_source")), "true") ||
+			strings.TrimSpace(r.FormValue("upsert_by_source")) == "1"
+		var allowedRoles []string
+		if rawRoles := strings.TrimSpace(r.FormValue("allowed_roles")); rawRoles != "" {
+			for _, p := range strings.Split(rawRoles, ",") {
+				if tp := strings.TrimSpace(p); tp != "" {
+					allowedRoles = append(allowedRoles, tp)
+				}
+			}
+		}
 
 		return domain.IngestFileRequest{
-			Filename:      hdr.Filename,
-			ContentType:   hdr.Header.Get("Content-Type"),
-			Data:          data,
-			Namespace:     r.FormValue("namespace"),
-			Title:         r.FormValue("title"),
-			Source:        r.FormValue("source"),
-			CategoryPath:  r.FormValue("category_path"),
-			CrossPaths:    cross,
-			Summary:       r.FormValue("summary"),
-			AutoClassify:  autoClassify,
-			OCRMode:       r.FormValue("ocr_mode"),
+			Filename:       hdr.Filename,
+			ContentType:    hdr.Header.Get("Content-Type"),
+			Data:           data,
+			Namespace:      r.FormValue("namespace"),
+			Title:          r.FormValue("title"),
+			Source:         r.FormValue("source"),
+			CategoryPath:   r.FormValue("category_path"),
+			CrossPaths:     cross,
+			Summary:        r.FormValue("summary"),
+			AutoClassify:   autoClassify,
+			UpsertBySource: upsertBySource,
+			AllowedRoles:   allowedRoles,
+			OCRMode:        r.FormValue("ocr_mode"),
 			OCRProvider:   r.FormValue("ocr_provider"),
 			ChatProvider:  r.FormValue("chat_provider"),
 			EmbedProvider: r.FormValue("embed_provider"),
@@ -225,11 +314,99 @@ func (s *Server) parseFileRequest(w http.ResponseWriter, r *http.Request) (domai
 	return req, nil
 }
 
+func (s *Server) handleSyncCodeFiles(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
+		return
+	}
+	var req domain.SyncCodeFilesRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON payload")
+		return
+	}
+	res, err := s.svc.SyncCodeFiles(r.Context(), req)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleIssueScopeToken(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read body")
+		return
+	}
+	var req domain.ScopeTokenRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
+		return
+	}
+	res, err := service.IssueScopeToken(req, s.scopeSecret)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListRolePolicies(w http.ResponseWriter, r *http.Request) {
+	items, err := s.svc.ListRolePolicies(r.Context(), r.URL.Query().Get("namespace"))
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.RolePolicy{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleUpsertRolePolicy(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read body")
+		return
+	}
+	var policy domain.RolePolicy
+	if err := json.Unmarshal(body, &policy); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
+		return
+	}
+	if err := s.svc.UpsertRolePolicy(r.Context(), policy); err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true})
+}
+
+func (s *Server) handleDeleteRolePolicy(w http.ResponseWriter, r *http.Request) {
+	ns := r.PathValue("namespace")
+	role := r.PathValue("role")
+	if err := s.svc.DeleteRolePolicy(r.Context(), ns, role); err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
 func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
-	items, total, err := s.svc.ListDocuments(r.Context(), q.Get("namespace"), q.Get("search"), limit, offset)
+	sc, lockedNS, isToken := scopeFromRequest(r)
+	ns := q.Get("namespace")
+	if isToken && lockedNS != "" {
+		ns = lockedNS
+	}
+	effScope, err := s.svc.ResolveEffectiveScope(r.Context(), ns, nil, &sc)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	items, total, err := s.svc.ListDocumentsScoped(r.Context(), ns, q.Get("search"), limit, offset, effScope)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -242,7 +419,8 @@ func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	chunks, err := s.svc.ListDocumentChunks(r.Context(), id)
+	sc, _, _ := scopeFromRequest(r)
+	chunks, err := s.svc.ListDocumentChunksScoped(r.Context(), id, sc)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -256,7 +434,8 @@ func (s *Server) handleListChunks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListSections(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	heading := r.URL.Query().Get("heading")
-	resp, err := s.svc.ReadDocumentSections(r.Context(), id, heading)
+	sc, _, _ := scopeFromRequest(r)
+	resp, err := s.svc.ReadDocumentSectionsScoped(r.Context(), id, heading, sc)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -267,7 +446,17 @@ func (s *Server) handleListSections(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKBTOC(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	node, err := s.svc.GetKnowledgeTOC(r.Context(), q.Get("namespace"), q.Get("path"), limit)
+	sc, lockedNS, isToken := scopeFromRequest(r)
+	ns := q.Get("namespace")
+	if isToken && lockedNS != "" {
+		ns = lockedNS
+	}
+	effScope, err := s.svc.ResolveEffectiveScope(r.Context(), ns, nil, &sc)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	node, err := s.svc.GetKnowledgeTOCScoped(r.Context(), ns, q.Get("path"), limit, effScope)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -278,7 +467,17 @@ func (s *Server) handleKBTOC(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKBIndexSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, err := s.svc.SearchKnowledgeIndex(r.Context(), q.Get("namespace"), q.Get("q"), limit)
+	sc, lockedNS, isToken := scopeFromRequest(r)
+	ns := q.Get("namespace")
+	if isToken && lockedNS != "" {
+		ns = lockedNS
+	}
+	effScope, err := s.svc.ResolveEffectiveScope(r.Context(), ns, nil, &sc)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	items, err := s.svc.SearchKnowledgeIndexScoped(r.Context(), ns, q.Get("q"), limit, effScope)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -309,6 +508,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
 		return
 	}
+	sc, lockedNS, isToken := scopeFromRequest(r)
+	if isToken {
+		req.Namespace = lockedNS
+		req.CallerRoles = nil
+		req.Scope = &sc
+	} else if sc.BypassRBAC || len(sc.CallerRoles) > 0 {
+		req.Scope = &sc
+	}
 	hits, mode, embedProv, err := s.svc.Search(r.Context(), req)
 	if err != nil {
 		s.mapError(w, err)
@@ -335,6 +542,14 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "malformed JSON")
 		return
 	}
+	sc, lockedNS, isToken := scopeFromRequest(r)
+	if isToken {
+		req.Namespace = lockedNS
+		req.CallerRoles = nil
+		req.Scope = &sc
+	} else if sc.BypassRBAC || len(sc.CallerRoles) > 0 {
+		req.Scope = &sc
+	}
 	resp, err := s.svc.Query(r.Context(), req)
 	if err != nil {
 		s.mapError(w, err)
@@ -349,6 +564,8 @@ func (s *Server) mapError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
 	case errors.Is(err, domain.ErrUnauthorized):
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, domain.ErrForbiddenScope):
+		writeError(w, http.StatusForbidden, "forbidden_scope", err.Error())
 	case errors.Is(err, domain.ErrDocumentNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, domain.ErrProviderNotFound), errors.Is(err, domain.ErrEmbeddingNotReady):

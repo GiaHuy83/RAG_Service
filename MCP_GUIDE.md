@@ -17,12 +17,13 @@ Connect any AI Agent via Streamable HTTP (`/mcp`) using `mcp.example.json`:
 - `browse_knowledge_toc` — Navigate the Entry-Point Hierarchical TOC (`path`, `namespace`) in `O(log N)` hops
 - `search_knowledge_index` — Search document titles, category paths, summaries, and headings without reading chunks
 - `read_document_sections` — Read clean de-overlapped logical `# Heading` sections of a document
-- `ingest_document` — Chunk, optionally `auto_classify` into `category_path`/`cross_paths`, embed, and store a document
+- `ingest_document` — Adaptive/code chunk, optionally `auto_classify`, `upsert_by_source`, RBAC `allowed_roles`, embed, and store a document
+- `sync_code_files` — Incrementally sync source code files for Coding Agents (preserves `LineStart..LineEnd` & `Symbol`, skips unchanged `content_hash`)
 - `ingest_file_ocr` — Ingest PDF/Image/Text (`data_base64`) via 2-tier native PDF + Vision AI OCR-to-Markdown
 - `ocr_preview_file` — Preview Markdown extracted from PDF/Image without saving
 - `list_documents` / `delete_document` — Manage knowledge base documents
-- `search_chunks` — Hybrid RRF retrieval (vector cosine + keyword FTS)
-- `rag_query` — Full RAG grounded answer with citations (`retrieval_strategy`: `hybrid | tree_index | auto`)
+- `search_chunks` — RBAC-scoped Hybrid RRF retrieval (vector cosine + keyword FTS)
+- `rag_query` — Full RAG grounded answer (`retrieval_strategy`: `hybrid | tree_index | auto`, `web_search_mode`: `off | fallback | always`, `caller_roles`)
 - `get_integration_guide` — Read `AI_GUIDE.md`
 
 ## MCP Resources

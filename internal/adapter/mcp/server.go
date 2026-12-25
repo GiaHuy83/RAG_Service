@@ -233,17 +233,47 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"title":         map[string]any{"type": "string"},
-					"content":       map[string]any{"type": "string"},
-					"namespace":     map[string]any{"type": "string"},
-					"category_path": map[string]any{"type": "string", "description": "Hierarchical path e.g. commerce/payments/refunds"},
-					"cross_paths":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional cross-category symlink paths"},
-					"summary":       map[string]any{"type": "string"},
-					"auto_classify": map[string]any{"type": "boolean", "description": "Auto-assign category_path, cross_paths and summary using AI"},
-					"chunk_size":    map[string]any{"type": "integer"},
-					"chunk_overlap": map[string]any{"type": "integer"},
+					"title":            map[string]any{"type": "string"},
+					"content":          map[string]any{"type": "string"},
+					"source":           map[string]any{"type": "string", "description": "File path or logical source ID for upsert"},
+					"namespace":        map[string]any{"type": "string"},
+					"category_path":    map[string]any{"type": "string", "description": "Hierarchical path e.g. commerce/payments/refunds"},
+					"cross_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional cross-category symlink paths"},
+					"summary":          map[string]any{"type": "string"},
+					"auto_classify":    map[string]any{"type": "boolean", "description": "Auto-assign category_path, cross_paths and summary using AI"},
+					"upsert_by_source": map[string]any{"type": "boolean", "description": "Skip unchanged content_hash or replace existing doc with same source"},
+					"allowed_roles":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "RBAC roles permitted to query this doc (default ['*'])"},
+					"chunk_size":       map[string]any{"type": "integer"},
+					"chunk_overlap":    map[string]any{"type": "integer"},
 				},
 				"required": []string{"title", "content"},
+			},
+		},
+		{
+			"name":        "sync_code_files",
+			"description": "Incrementally sync source code files (.go, .ts, .py, .cs, .sql) for Coding Agents. Uses symbol-aware chunking with LineStart/LineEnd and skips unchanged content_hash.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"namespace":      map[string]any{"type": "string"},
+					"embed_provider": map[string]any{"type": "string"},
+					"allowed_roles":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"delete_missing": map[string]any{"type": "boolean"},
+					"files": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"path":          map[string]any{"type": "string"},
+								"content":       map[string]any{"type": "string"},
+								"content_type":  map[string]any{"type": "string"},
+								"category_path": map[string]any{"type": "string"},
+							},
+							"required": []string{"path", "content"},
+						},
+					},
+				},
+				"required": []string{"files"},
 			},
 		},
 		{
@@ -349,14 +379,17 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "rag_query",
-			"description": "Ask a question using Hybrid RAG or Hierarchical Tree-Index RAG (retrieval_strategy: 'hybrid' | 'tree_index' | 'auto') + chosen AI provider with citations.",
+			"description": "Ask a question using Hybrid RAG or Hierarchical Tree-Index RAG (retrieval_strategy: 'hybrid' | 'tree_index' | 'auto'), optional web_search_mode ('off' | 'fallback' | 'always'), and RBAC caller_roles.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query":              map[string]any{"type": "string"},
 					"provider":           map[string]any{"type": "string", "description": "gemini | openai | claude | openai_compat"},
+					"router_model":       map[string]any{"type": "string", "description": "Optional lightweight model for tree routing"},
 					"namespace":          map[string]any{"type": "string"},
 					"retrieval_strategy": map[string]any{"type": "string", "description": "hybrid | tree_index | auto"},
+					"web_search_mode":    map[string]any{"type": "string", "description": "off | fallback | always"},
+					"caller_roles":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"max_context_tokens": map[string]any{"type": "integer"},
 					"top_k":              map[string]any{"type": "integer"},
 				},
@@ -437,6 +470,10 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)
 		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents", args)
+	case "sync_code_files":
+		var args map[string]any
+		_ = json.Unmarshal(params.Arguments, &args)
+		text, isErr = s.callAPI(ctx, http.MethodPost, "/api/v1/documents/sync", args)
 	case "ingest_file_ocr":
 		var args map[string]any
 		_ = json.Unmarshal(params.Arguments, &args)

@@ -72,6 +72,9 @@ func (a *Adapter) Chat(ctx context.Context, req domain.ChatRequest) (*domain.Cha
 		"messages":    msgs,
 		"temperature": req.Temperature,
 	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	}
 
 	raw, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/chat/completions", bytes.NewReader(raw))
@@ -142,6 +145,63 @@ func (a *Adapter) Embed(ctx context.Context, text string) ([]float32, error) {
 		return nil, fmt.Errorf("%w: %s embed returned empty vector", domain.ErrProviderFailure, a.cfg.ProviderName)
 	}
 	return parsed.Data[0].Embedding, nil
+}
+
+// EmbedBatch implements domain.BatchEmbedder using OpenAI's array input (up to 64 items per HTTP call).
+func (a *Adapter) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if !a.SupportsEmbed() {
+		return nil, domain.ErrEmbeddingNotReady
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	const batchSize = 64
+	out := make([][]float32, len(texts))
+	for start := 0; start < len(texts); start += batchSize {
+		end := start + batchSize
+		if end > len(texts) {
+			end = len(texts)
+		}
+		payload := map[string]any{
+			"model":      a.cfg.EmbedModel,
+			"input":      texts[start:end],
+			"dimensions": domain.EmbeddingDimension,
+		}
+		raw, _ := json.Marshal(payload)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/embeddings", bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+
+		resp, err := a.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s batch embed error: %v", domain.ErrProviderFailure, a.cfg.ProviderName, err)
+		}
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("%w: %s batch embed HTTP %d: %s", domain.ErrProviderFailure, a.cfg.ProviderName, resp.StatusCode, string(respBytes))
+		}
+		var parsed struct {
+			Data []struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(respBytes, &parsed); err != nil || len(parsed.Data) != end-start {
+			return nil, fmt.Errorf("%w: %s batch embed returned mismatched vectors", domain.ErrProviderFailure, a.cfg.ProviderName)
+		}
+		for i, item := range parsed.Data {
+			idx := item.Index
+			if idx < 0 || idx >= end-start {
+				idx = i
+			}
+			out[start+idx] = item.Embedding
+		}
+	}
+	return out, nil
 }
 
 func (a *Adapter) ExtractDocumentMarkdown(ctx context.Context, req domain.OCRRequest) (*domain.OCRResult, error) {

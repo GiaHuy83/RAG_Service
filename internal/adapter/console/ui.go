@@ -131,8 +131,14 @@ const consoleHTML = `<!DOCTYPE html>
                 <option value="hybrid">Hybrid (pgvector + FTS)</option>
                 <option value="auto">Auto (Thông minh)</option>
               </select>
-              <input id="q-namespace" value="default" placeholder="Namespace" style="max-width:140px" />
-              <input id="q-topk" type="number" value="5" min="1" max="20" style="max-width:90px" title="Top-K chunks" />
+              <select id="q-web-mode" style="max-width:205px" title="Chế độ duyệt Web">
+                <option value="off">Web: Tắt (Chỉ nội bộ)</option>
+                <option value="fallback">Web: Dự phòng khi thiếu KB</option>
+                <option value="always">Web: Kết hợp song song</option>
+              </select>
+              <input id="q-roles" placeholder="Role giả lập (vd: customer,admin)" style="max-width:190px" title="Để trống = mặc định; nhập role để test RBAC Scope" />
+              <input id="q-namespace" value="default" placeholder="Namespace" style="max-width:130px" />
+              <input id="q-topk" type="number" value="5" min="1" max="20" style="max-width:80px" title="Top-K chunks" />
             </div>
             <button class="btn-secondary btn-sm" onclick="clearChat()">Xóa hội thoại</button>
           </div>
@@ -267,7 +273,12 @@ const consoleHTML = `<!DOCTYPE html>
         <label>Tóm tắt 1 dòng (Summary — để trống nếu muốn AI/hệ thống tự tạo)</label>
         <input id="in-summary" placeholder="Quy định hoàn tiền đơn hàng qua PayOS trong 30 ngày..." />
       </div>
-      <label class="toggle-row" style="margin-bottom:12px;"><input id="in-autoclassify" type="checkbox" checked /> <span>Tự động phân loại Category Path &amp; Summary bằng AI khi nạp</span></label>
+      <div class="row-2">
+        <div class="form-group"><label>Allowed Roles (RBAC, mặc định *)</label><input id="in-roles" value="*" placeholder="*, admin, finance, staff" /></div>
+        <div class="form-group"><label>Source / Đường dẫn File (cho Upsert)</label><input id="in-source" placeholder="vd: policies/refund.md hoặc src/auth.go" /></div>
+      </div>
+      <label class="toggle-row" style="margin-bottom:8px;"><input id="in-autoclassify" type="checkbox" checked /> <span>Tự động phân loại Category Path &amp; Summary bằng AI khi nạp</span></label>
+      <label class="toggle-row" style="margin-bottom:12px;"><input id="in-upsert" type="checkbox" /> <span>Upsert theo Source (Bỏ qua OCR/Embed nếu file không đổi)</span></label>
       <div class="row-2">
         <div class="form-group"><label>Chunk Size (ký tự)</label><input id="in-size" type="number" value="800" /></div>
         <div class="form-group"><label>Chunk Overlap (ký tự)</label><input id="in-overlap" type="number" value="150" /></div>
@@ -332,6 +343,14 @@ const consoleHTML = `<!DOCTYPE html>
           { key: "api_key", label: "API Key", secret: true },
           { key: "chat_model", label: "Chat Model", secret: false },
           { key: "embed_model", label: "Embed Model (tuỳ chọn)", secret: false }
+        ]
+      },
+      web_search: {
+        title: "Web Search Toggle (Tavily / Brave / DuckDuckGo)",
+        supportsEmbed: false,
+        fields: [
+          { key: "engine", label: "Engine (ddg | tavily | brave | native)", secret: false },
+          { key: "api_key", label: "Tavily / Brave API Key (để trống nếu dùng DDG/Native)", secret: true }
         ]
       }
     };
@@ -409,6 +428,8 @@ const consoleHTML = `<!DOCTYPE html>
       const btn = document.getElementById("btn-ask");
       btn.disabled = true; btn.textContent = "Đang truy xuất...";
       try {
+        const rawRoles = document.getElementById("q-roles").value.trim();
+        const callerRoles = rawRoles ? rawRoles.split(",").map(s => s.trim()).filter(Boolean) : [];
         const res = await apiFetch("/api/v1/rag/query", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -416,6 +437,8 @@ const consoleHTML = `<!DOCTYPE html>
             query: q,
             provider: document.getElementById("q-provider").value,
             retrieval_strategy: document.getElementById("q-strategy").value,
+            web_search_mode: document.getElementById("q-web-mode").value,
+            caller_roles: callerRoles,
             namespace: document.getElementById("q-namespace").value.trim() || "default",
             top_k: parseInt(document.getElementById("q-topk").value, 10) || 5
           })
@@ -423,10 +446,17 @@ const consoleHTML = `<!DOCTYPE html>
         let citesHTML = "";
         const traceInfo = (res.tree_trace && res.tree_trace.length) ? (' | trace: ' + res.tree_trace.join(' → ')) : '';
         const tokInfo = res.context_tokens_est ? (' | ~' + res.context_tokens_est + ' ctx tokens') : '';
-        if (res.citations && res.citations.length) {
-          citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + res.citations.length + ' nguồn trích dẫn (' + res.retrieval_mode + tokInfo + traceInfo + ' • ' + res.latency_ms + 'ms)</summary>' +
-            res.citations.map((c, i) => '<div class="citation-card"><strong>[' + (i+1) + '] ' + escapeHTML(c.document_title || c.document_id) + (c.heading ? ' › ' + escapeHTML(c.heading) : '') + '</strong> <span style="color:var(--muted)">(cosine: ' + Number(c.vector_score||0).toFixed(3) + ' | score: ' + Number(c.score||0).toFixed(4) + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(c.content) + '</div></div>').join("") +
-            '</details>';
+        const cacheTag = res.cache_hit ? ' | CACHE HIT' : '';
+        const webTag = res.web_search_used ? ' | WEB' : '';
+        if ((res.citations && res.citations.length) || (res.web_citations && res.web_citations.length)) {
+          const kbCards = (res.citations || []).map((c, i) => {
+            const lineInfo = c.line_start ? (' :L' + c.line_start + '-' + c.line_end) : '';
+            return '<div class="citation-card"><strong>[KB-' + (i+1) + '] ' + escapeHTML(c.document_title || c.document_id) + (c.heading ? ' › ' + escapeHTML(c.heading) : '') + lineInfo + '</strong> <span style="color:var(--muted)">(cosine: ' + Number(c.vector_score||0).toFixed(3) + ' | score: ' + Number(c.score||0).toFixed(4) + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(c.content) + '</div></div>';
+          }).join("");
+          const webCards = (res.web_citations || []).map((w, i) =>
+            '<div class="citation-card" style="border-color:rgba(16,185,129,0.35)"><strong>[WEB-' + (i+1) + '] <a href="' + escapeHTML(w.url) + '" target="_blank" rel="noreferrer" style="color:var(--green)">' + escapeHTML(w.title || w.url) + '</a></strong> <span style="color:var(--muted)">(' + escapeHTML(w.engine || 'web') + ')</span><div style="margin-top:4px;color:#cbd5e1">' + escapeHTML(w.snippet || '') + '</div></div>'
+          ).join("");
+          citesHTML = '<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--accent);font-size:12px">Xem ' + (res.citations||[]).length + ' nguồn KB + ' + (res.web_citations||[]).length + ' nguồn Web (' + res.retrieval_mode + tokInfo + traceInfo + cacheTag + webTag + ' • ' + res.latency_ms + 'ms)</summary>' + kbCards + webCards + '</details>';
         }
         box.innerHTML += '<div class="msg msg-ai"><strong>' + escapeHTML(res.provider + ' / ' + res.model) + ':</strong>\n' + escapeHTML(res.answer) + citesHTML + '</div>';
         box.scrollTop = box.scrollHeight;
@@ -548,9 +578,12 @@ const consoleHTML = `<!DOCTYPE html>
           fd.append("file", file);
           fd.append("title", document.getElementById("in-title").value.trim());
           fd.append("namespace", document.getElementById("in-ns").value.trim() || "default");
+          fd.append("source", document.getElementById("in-source").value.trim() || file.name);
           fd.append("category_path", document.getElementById("in-cat").value.trim());
           fd.append("cross_paths", document.getElementById("in-cross").value.trim());
           fd.append("summary", document.getElementById("in-summary").value.trim());
+          fd.append("allowed_roles", document.getElementById("in-roles").value.trim() || "*");
+          fd.append("upsert_by_source", document.getElementById("in-upsert").checked ? "true" : "false");
           fd.append("auto_classify", document.getElementById("in-autoclassify").checked ? "true" : "false");
           fd.append("ocr_mode", document.getElementById("in-ocrmode").value);
           fd.append("ocr_provider", document.getElementById("in-ocrprov").value);
@@ -565,9 +598,12 @@ const consoleHTML = `<!DOCTYPE html>
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               title: document.getElementById("in-title").value.trim(),
+              source: document.getElementById("in-source").value.trim(),
               namespace: document.getElementById("in-ns").value.trim() || "default",
               category_path: document.getElementById("in-cat").value.trim(),
               cross_paths: document.getElementById("in-cross").value.split(",").map(s => s.trim()).filter(Boolean),
+              allowed_roles: (document.getElementById("in-roles").value || "*").split(",").map(s => s.trim()).filter(Boolean),
+              upsert_by_source: document.getElementById("in-upsert").checked,
               summary: document.getElementById("in-summary").value.trim(),
               auto_classify: document.getElementById("in-autoclassify").checked,
               chunk_size: parseInt(document.getElementById("in-size").value, 10) || 800,

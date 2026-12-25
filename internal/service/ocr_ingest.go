@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -200,6 +202,33 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 		data = decoded
 	}
 
+	ns := strings.TrimSpace(req.Namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "file_upload"
+	}
+
+	rawSum := sha256.Sum256(data)
+	rawHash := hex.EncodeToString(rawSum[:])
+
+	// Pre-OCR Dedupe: skip expensive Tier-2 Vision AI OCR + Embedding if identical file bytes were already ingested
+	if req.UpsertBySource && req.Source != "" {
+		if existing, err := s.repo.GetDocumentBySource(ctx, ns, source); err == nil && existing != nil {
+			if existing.Metadata != nil && existing.Metadata["raw_file_hash"] == rawHash {
+				return &domain.IngestFileResponse{
+					Document:         existing,
+					ExtractionMethod: existing.Metadata["extraction_method"],
+					OCRProvider:      existing.Metadata["ocr_provider"],
+					EstimatedPages:   1,
+					ExtractedPreview: existing.Summary,
+				}, nil
+			}
+		}
+	}
+
 	extRes, err := s.ExtractFileMarkdown(ctx, req.Filename, req.ContentType, data, req.OCRMode, req.OCRProvider)
 	if err != nil {
 		return nil, err
@@ -214,18 +243,15 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 			title = "Uploaded Document"
 		}
 	}
-	source := strings.TrimSpace(req.Source)
-	if source == "" {
-		source = "file_upload"
-	}
 
-	meta := make(map[string]string, len(req.Metadata)+4)
+	meta := make(map[string]string, len(req.Metadata)+5)
 	for k, v := range req.Metadata {
 		meta[k] = v
 	}
 	if req.Filename != "" {
 		meta["original_filename"] = req.Filename
 	}
+	meta["raw_file_hash"] = rawHash
 	meta["extraction_method"] = extRes.ExtractionMethod
 	meta["estimated_pages"] = strconv.Itoa(extRes.EstimatedPages)
 	if extRes.OCRProvider != "" {
@@ -233,20 +259,22 @@ func (s *RAGService) IngestFile(ctx context.Context, req domain.IngestFileReques
 	}
 
 	doc, err := s.IngestDocument(ctx, domain.IngestDocumentRequest{
-		Namespace:     req.Namespace,
-		Title:         title,
-		Source:        source,
-		ContentType:   "text/markdown",
-		Content:       extRes.Markdown,
-		ChunkSize:     req.ChunkSize,
-		ChunkOverlap:  req.ChunkOverlap,
-		EmbedProvider: req.EmbedProvider,
-		CategoryPath:  req.CategoryPath,
-		CrossPaths:    req.CrossPaths,
-		Summary:       req.Summary,
-		AutoClassify:  req.AutoClassify,
-		ChatProvider:  req.ChatProvider,
-		Metadata:      meta,
+		Namespace:      ns,
+		Title:          title,
+		Source:         source,
+		ContentType:    "text/markdown",
+		Content:        extRes.Markdown,
+		ChunkSize:      req.ChunkSize,
+		ChunkOverlap:   req.ChunkOverlap,
+		EmbedProvider:  req.EmbedProvider,
+		CategoryPath:   req.CategoryPath,
+		CrossPaths:     req.CrossPaths,
+		Summary:        req.Summary,
+		AutoClassify:   req.AutoClassify,
+		UpsertBySource: req.UpsertBySource,
+		AllowedRoles:   req.AllowedRoles,
+		ChatProvider:   req.ChatProvider,
+		Metadata:       meta,
 	})
 	if err != nil {
 		return nil, err

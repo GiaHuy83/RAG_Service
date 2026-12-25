@@ -18,11 +18,13 @@ import (
 	"rag-service/internal/adapter/ai/claude"
 	"rag-service/internal/adapter/ai/gemini"
 	"rag-service/internal/adapter/ai/openai"
+	"rag-service/internal/adapter/classifier/laya"
 	"rag-service/internal/adapter/console"
 	httpserver "rag-service/internal/adapter/http"
 	"rag-service/internal/adapter/mcp"
 	"rag-service/internal/adapter/storage/memory"
 	"rag-service/internal/adapter/storage/postgres"
+	"rag-service/internal/adapter/websearch"
 	"rag-service/internal/config"
 	"rag-service/internal/domain"
 	"rag-service/internal/service"
@@ -118,8 +120,23 @@ func main() {
 		}, httpClient), false, false)
 	}
 
-	// 3. Core Service + Hot-Reload DB AI Keys
-	ragSvc := service.NewRAGService(repo, registry, cfg.DefaultChunkSize, cfg.DefaultChunkOverlap, cfg.DefaultTopK, logger)
+	// 3. Core Service + Web Search + Optional Laya Classifier + Hot-Reload DB AI Keys
+	wsMgr := websearch.NewManager(nil)
+	if cfg.TavilyAPIKey != "" {
+		wsMgr.Configure(cfg.WebSearchProvider, cfg.TavilyAPIKey)
+	} else if cfg.BraveSearchAPIKey != "" {
+		wsMgr.Configure("brave", cfg.BraveSearchAPIKey)
+	} else {
+		wsMgr.Configure(cfg.WebSearchProvider, "")
+	}
+
+	ragSvc := service.NewRAGService(repo, registry, cfg.DefaultChunkSize, cfg.DefaultChunkOverlap, cfg.DefaultTopK, logger).
+		WithWebSearch(wsMgr).
+		WithDefaults(cfg.DefaultRouterModel, cfg.DefaultMaxCtxTokens)
+
+	if strings.EqualFold(strings.TrimSpace(cfg.ClassifierProvider), "laya") && strings.TrimSpace(cfg.LayaBaseURL) != "" {
+		ragSvc.WithClassifier(laya.New(cfg.LayaBaseURL, cfg.LayaAPIKey, nil))
+	}
 
 	loadCtx, loadCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := ragSvc.LoadProvidersFromDB(loadCtx); err != nil {
@@ -129,6 +146,9 @@ func main() {
 
 	// 4. Mount REST API + Embedded Console (/console) + Streamable HTTP MCP (/mcp)
 	apiServer := httpserver.New(ragSvc, cfg.APIKeys, logger)
+	if cfg.ScopeSigningSecret != "" {
+		apiServer.SetScopeSecret(cfg.ScopeSigningSecret)
+	}
 	apiServer.MountConsole(console.NewHandler(ragSvc, cfg.APIKeys, cfg.AppURL, cfg.DBSchema))
 	apiServer.MountMCP(mcp.NewServer(mcp.Config{
 		BaseURL:      cfg.AppURL,

@@ -12,15 +12,18 @@ Standalone, stateless **Multi-AI RAG Microservice** in Go 1.22 backed by **Supab
 4. **Grounded Multi-AI Generation**: Switch dynamically between `gemini`, `openai`, `claude`, and `openai_compat` with inline citations `[1]`, `[2]`.
 
 ## 2. REST API (Auth: `X-API-Key`)
-- `POST /api/v1/documents` — Ingest document (supports `category_path`, `cross_paths`, `summary`, `auto_classify`)
-- `POST /api/v1/documents/upload` — Upload PDF / Image (`png`, `jpeg`, `webp`) / Text via `multipart/form-data` or JSON `data_base64` with 2-tier OCR (`ocr_mode`: `auto|force_ocr|native_only`)
+- `POST /api/v1/documents` — Ingest document (supports `category_path`, `cross_paths`, `summary`, `auto_classify`, `upsert_by_source`, `allowed_roles`)
+- `POST /api/v1/documents/upload` — Upload PDF / Image (`png`, `jpeg`, `webp`) / Text via `multipart/form-data` or JSON `data_base64` with 2-tier OCR (`ocr_mode`: `auto|force_ocr|native_only`) & Pre-OCR SHA-256 dedupe
+- `POST /api/v1/documents/sync` — Batch incremental source code sync for Coding Agents (`files[]` with symbol/line chunking)
 - `POST /api/v1/documents/ocr-preview` — Extract Markdown from PDF/Image without saving
+- `POST /api/v1/auth/scope-token` — Issue HMAC-signed `rscope_` token for frontend RBAC enforcement
+- `GET/PUT/DELETE /api/v1/rbac/policies` — Manage per-role category prefix & web search policies
 - `GET /api/v1/documents` — List documents (`?namespace=...&search=...`)
-- `GET /api/v1/documents/{id}/chunks` — Inspect generated chunks
+- `GET /api/v1/documents/{id}/chunks` — Inspect generated chunks (with `symbol`, `line_start`, `line_end`)
 - `GET /api/v1/documents/{id}/sections` — Read clean de-overlapped logical `# Heading` sections (`?heading=...`)
 - `DELETE /api/v1/documents/{id}` — Delete document & chunks
-- `GET /api/v1/kb/toc` — Browse Hierarchical Knowledge TOC (`?namespace=...&path=...`)
-- `GET /api/v1/kb/index-search` — Fast index-only search across titles, paths, summaries & headings (`?namespace=...&q=...`)
-- `POST /api/v1/rag/search` — Hybrid retrieval only (returns ranked chunks + cosine/RRF scores)
-- `POST /api/v1/rag/query` — Full RAG query (`provider`, `retrieval_strategy`: `hybrid|tree_index|auto`, `namespace`, `top_k`, `query`) → grounded answer + `citations` + `tree_trace`
+- `GET /api/v1/kb/toc` — Browse RBAC-filtered Hierarchical Knowledge TOC (`?namespace=...&path=...`)
+- `GET /api/v1/kb/index-search` — Fast GIN weighted `tsvector` index search (`?namespace=...&q=...`)
+- `POST /api/v1/rag/search` — RBAC-scoped hybrid retrieval (`caller_roles`)
+- `POST /api/v1/rag/query` — Full RAG query (`provider`, `router_model`, `retrieval_strategy`: `hybrid|tree_index|auto`, `web_search_mode`: `off|fallback|always`, `caller_roles`) → grounded answer + `[KB-x]`/`[WEB-x]` citations + `tree_trace`
 - `GET /health` — Health check & active AI providers

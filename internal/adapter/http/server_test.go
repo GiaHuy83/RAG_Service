@@ -167,4 +167,39 @@ func TestHTTP_ConsoleHotReloadAndMCP(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "plain_text") {
 		t.Fatalf("MCP ocr_preview_file = %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 7. Test POST /api/v1/documents/sync + RBAC Signed Scope Token enforcement (403 on restricted doc)
+	syncBody := `{"namespace":"app","allowed_roles":["admin"],"files":[{"path":"cmd/main.go","content":"package main\nfunc StartServer() {}\n"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/documents/sync", bytes.NewBufferString(syncBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ingested":1`) {
+		t.Fatalf("POST /api/v1/documents/sync = %d: %s", rec.Code, rec.Body.String())
+	}
+	var syncRes domain.SyncCodeFilesResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &syncRes)
+
+	// Issue customer scope token
+	tokReq := `{"namespace":"app","roles":["customer"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/scope-token", bytes.NewBufferString(tokReq))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", "rag-key")
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/scope-token = %d: %s", rec.Code, rec.Body.String())
+	}
+	var tokRes domain.ScopeTokenResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &tokRes)
+
+	// Customer scope token MUST get 403 Forbidden when reading admin-only synced file sections
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+syncRes.DocumentIDs[0]+"/sections", nil)
+	req.Header.Set("Authorization", "Bearer "+tokRes.Token)
+	rec = httptest.NewRecorder()
+	apiSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for customer reading admin doc, got %d: %s", rec.Code, rec.Body.String())
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"rag-service/internal/adapter/ai"
 	"rag-service/internal/adapter/ai/gemini"
 	"rag-service/internal/adapter/storage/memory"
+	"rag-service/internal/adapter/websearch"
 	"rag-service/internal/domain"
 	"rag-service/internal/service"
 )
@@ -363,5 +364,223 @@ func TestRAGService_PDFNativeAndVisionOCRPipeline(t *testing.T) {
 	}
 	if imgResp.ExtractionMethod != "vision_ai_ocr" || visionCalls != 2 || lastMIME != "image/png" {
 		t.Fatalf("expected vision_ai_ocr on image/png, got method=%s calls=%d mime=%s", imgResp.ExtractionMethod, visionCalls, lastMIME)
+	}
+}
+
+func TestRAGService_System1ZeroLLMRouter_Dedupe_CodeSync_RBAC_And_WebToggle(t *testing.T) {
+	chatCalls := 0
+	embedCalls := 0
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, ":batchEmbedContents") {
+			embedCalls++
+			var body struct {
+				Requests []any `json:"requests"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			embs := make([]map[string]any, len(body.Requests))
+			for i := range body.Requests {
+				v := make([]float32, domain.EmbeddingDimension)
+				v[0] = 0.9
+				embs[i] = map[string]any{"values": v}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": embs})
+			return
+		}
+		if strings.Contains(r.URL.Path, ":embedContent") {
+			embedCalls++
+			v := make([]float32, domain.EmbeddingDimension)
+			v[0] = 0.9
+			_ = json.NewEncoder(w).Encode(map[string]any{"embedding": map[string]any{"values": v}})
+			return
+		}
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			chatCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]string{{"text": "Kết quả tổng hợp [KB-1] [WEB-1]."}}}},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer geminiSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"title":"Live Web Spec","url":"https://docs.example.com","content":"Latest external info"}]}`))
+	}))
+	defer webSrv.Close()
+
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	reg.Register(gemini.New(gemini.Config{
+		BaseURL:    geminiSrv.URL,
+		APIKey:     "test-key",
+		ChatModel:  "gemini-2.5-flash",
+		EmbedModel: "text-embedding-004",
+	}, geminiSrv.Client()), true, true)
+
+	wsMgr := websearch.NewManager(webSrv.Client())
+	wsMgr.SetProvider(websearch.NewTavilyWithURL("tvly-test", webSrv.URL, webSrv.Client()))
+	svc := service.NewRAGService(repo, reg, 400, 50, 3, nil).WithWebSearch(wsMgr)
+
+	ctx := context.Background()
+
+	// 1. SyncCodeFiles: ingest 2 code files, then re-sync unchanged -> skipped_unchanged=2 & 0 extra embed calls
+	sync1, err := svc.SyncCodeFiles(ctx, domain.SyncCodeFilesRequest{
+		Namespace: "proj",
+		Files: []domain.SyncCodeFileItem{
+			{Path: "internal/auth/token.go", Content: "package auth\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n"},
+			{Path: "internal/pay/refund.go", Content: "package pay\nfunc ProcessRefund(id string) error { return nil }\n"},
+		},
+	})
+	if err != nil || sync1.Ingested != 2 {
+		t.Fatalf("SyncCodeFiles initial failed: %+v err=%v", sync1, err)
+	}
+	embedsAfterSync1 := embedCalls
+	sync2, err := svc.SyncCodeFiles(ctx, domain.SyncCodeFilesRequest{
+		Namespace: "proj",
+		Files: []domain.SyncCodeFileItem{
+			{Path: "internal/auth/token.go", Content: "package auth\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n"},
+			{Path: "internal/pay/refund.go", Content: "package pay\nfunc ProcessRefund(id string) error { return nil }\n"},
+		},
+	})
+	if err != nil || sync2.SkippedUnchanged != 2 || embedCalls != embedsAfterSync1 {
+		t.Fatalf("expected 2 skipped unchanged with 0 extra embed calls: %+v embeds=%d/%d", sync2, embedCalls, embedsAfterSync1)
+	}
+
+	// 2. System-1 Zero-LLM Tree Router: clear match on "VerifyToken" -> ONLY 1 Chat() call (final answer), 0 router LLM calls!
+	chatCalls = 0
+	qRes, err := svc.Query(ctx, domain.QueryRequest{
+		Query:             "VerifyToken in internal/auth/token.go",
+		Namespace:         "proj",
+		RetrievalStrategy: "tree_index",
+		WebSearchMode:     "off",
+	})
+	if err != nil {
+		t.Fatalf("System-1 query failed: %v", err)
+	}
+	if chatCalls != 1 {
+		t.Fatalf("expected exactly 1 LLM Chat call (0 router calls), got %d", chatCalls)
+	}
+	if qRes.WebSearchUsed {
+		t.Fatalf("expected web_search_used=false when mode=off")
+	}
+
+	// 3. RBAC 6-Point Enforcement: admin-only doc must NOT be visible to customer/guest, and cache must NOT leak
+	adminDoc, err := svc.IngestDocument(ctx, domain.IngestDocumentRequest{
+		Title:         "Báo cáo Lương Nội Bộ",
+		Namespace:     "proj",
+		CategoryPath:  "finance/payroll",
+		AllowedRoles:  []string{"admin", "finance"},
+		EmbedProvider: "none",
+		Content:       "# Bảng lương\nTổng quỹ lương quý 4 là 2 tỷ.",
+	})
+	if err != nil {
+		t.Fatalf("admin ingest failed: %v", err)
+	}
+
+	// TOC for guest must hide finance/payroll
+	guestTOC, err := svc.GetKnowledgeTOCScoped(ctx, "proj", "", 50, domain.AccessScope{CallerRoles: []string{"guest"}})
+	if err != nil {
+		t.Fatalf("guest TOC failed: %v", err)
+	}
+	for _, b := range guestTOC.Branches {
+		if b.Path == "finance" {
+			t.Fatalf("RBAC leak: guest TOC exposed 'finance' branch!")
+		}
+	}
+
+	// Direct section read by guest -> ErrForbiddenScope
+	if _, err := svc.ReadDocumentSectionsScoped(ctx, adminDoc.ID, "", domain.AccessScope{CallerRoles: []string{"guest"}}); err != domain.ErrForbiddenScope {
+		t.Fatalf("expected ErrForbiddenScope for guest reading admin doc, got %v", err)
+	}
+
+	// Admin query hits & caches; guest query MUST NOT get admin's cached response!
+	adminAns, err := svc.Query(ctx, domain.QueryRequest{
+		Query:             "Tổng quỹ lương quý 4",
+		Namespace:         "proj",
+		RetrievalStrategy: "hybrid",
+		CallerRoles:       []string{"admin"},
+	})
+	if err != nil || len(adminAns.Citations) == 0 {
+		t.Fatalf("admin query failed: %+v err=%v", adminAns, err)
+	}
+	guestAns, err := svc.Query(ctx, domain.QueryRequest{
+		Query:             "Tổng quỹ lương quý 4",
+		Namespace:         "proj",
+		RetrievalStrategy: "hybrid",
+		CallerRoles:       []string{"guest"},
+	})
+	if err != nil {
+		t.Fatalf("guest query failed: %v", err)
+	}
+	if guestAns.CacheHit {
+		t.Fatalf("RBAC cache leak: guest received admin cached response!")
+	}
+	for _, c := range guestAns.Citations {
+		if c.DocumentID == adminDoc.ID {
+			t.Fatalf("RBAC leak: guest received citation from admin-only doc!")
+		}
+	}
+
+	// 4. Signed Scope Token round-trip
+	tokResp, err := service.IssueScopeToken(domain.ScopeTokenRequest{
+		Namespace: "proj",
+		Roles:     []string{"customer"},
+	}, "super-secret")
+	if err != nil {
+		t.Fatalf("IssueScopeToken failed: %v", err)
+	}
+	verifiedScope, lockedNS, err := service.VerifyScopeToken(tokResp.Token, "super-secret")
+	if err != nil || lockedNS != "proj" || len(verifiedScope.CallerRoles) != 1 || verifiedScope.CallerRoles[0] != "customer" {
+		t.Fatalf("VerifyScopeToken failed: scope=%+v ns=%s err=%v", verifiedScope, lockedNS, err)
+	}
+}
+
+func TestRAGService_WebSearchModes(t *testing.T) {
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{
+				{"content": map[string]any{"parts": []map[string]string{{"text": "Trả lời [KB-1] + [WEB-1]."}}}},
+			},
+		})
+	}))
+	defer geminiSrv.Close()
+
+	webCalls := 0
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webCalls++
+		_, _ = w.Write([]byte(`{"results":[{"title":"External Doc","url":"https://example.com","content":"Web context"}]}`))
+	}))
+	defer webSrv.Close()
+
+	repo := memory.New()
+	reg := ai.NewRegistry()
+	reg.Register(gemini.New(gemini.Config{BaseURL: geminiSrv.URL, APIKey: "k"}, geminiSrv.Client()), true, false)
+
+	wsMgr := websearch.NewManager(webSrv.Client())
+	wsMgr.SetProvider(websearch.NewTavilyWithURL("tvly-test", webSrv.URL, webSrv.Client()))
+	svc := service.NewRAGService(repo, reg, 400, 50, 3, nil).WithWebSearch(wsMgr)
+	ctx := context.Background()
+
+	// Fallback on empty KB -> MUST call web search
+	resFB, err := svc.Query(ctx, domain.QueryRequest{
+		Query:         "Tin tức mới nhất hôm nay",
+		Namespace:     "empty-ns",
+		WebSearchMode: "fallback",
+	})
+	if err != nil || !resFB.WebSearchUsed || len(resFB.WebCitations) != 1 || webCalls != 1 {
+		t.Fatalf("expected fallback web search on empty KB: used=%v cites=%d calls=%d err=%v", resFB.WebSearchUsed, len(resFB.WebCitations), webCalls, err)
+	}
+
+	// Always mode -> MUST call web search in parallel
+	resAlways, err := svc.Query(ctx, domain.QueryRequest{
+		Query:         "So sánh giá thị trường",
+		Namespace:     "empty-ns",
+		WebSearchMode: "always",
+	})
+	if err != nil || !resAlways.WebSearchUsed || webCalls != 2 {
+		t.Fatalf("expected always web search: used=%v calls=%d err=%v", resAlways.WebSearchUsed, webCalls, err)
 	}
 }

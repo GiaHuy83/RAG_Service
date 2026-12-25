@@ -187,8 +187,31 @@ func (s *RAGService) autoClassifyDocument(
 	return categoryPath, crossPaths, summary
 }
 
-// GetKnowledgeTOC returns the Entry-Point & Hierarchical Table of Contents at `currentPath`.
+func (s *RAGService) getNamespaceEntriesCached(ctx context.Context, ns string) ([]domain.DocumentIndexEntry, uint64, error) {
+	if s.indexCache != nil {
+		if entries, ver, ok := s.indexCache.Get(ns); ok {
+			return entries, ver, nil
+		}
+	}
+	entries, err := s.repo.ListNamespaceIndex(ctx, ns, "")
+	if err != nil {
+		return nil, 0, err
+	}
+	if s.indexCache != nil {
+		s.indexCache.Set(ns, entries)
+		return entries, s.indexCache.Version(ns), nil
+	}
+	return entries, 0, nil
+}
+
+// GetKnowledgeTOC returns the Entry-Point & Hierarchical Table of Contents at `currentPath` (unscoped admin view).
 func (s *RAGService) GetKnowledgeTOC(ctx context.Context, namespace, currentPath string, docLimit int) (*domain.TOCNodeResponse, error) {
+	return s.GetKnowledgeTOCScoped(ctx, namespace, currentPath, docLimit, domain.AccessScope{BypassRBAC: true})
+}
+
+// GetKnowledgeTOCScoped returns the Hierarchical Table of Contents filtered strictly by `scope`.
+// Branches with 0 permitted documents are hidden to prevent taxonomy leakage.
+func (s *RAGService) GetKnowledgeTOCScoped(ctx context.Context, namespace, currentPath string, docLimit int, scope domain.AccessScope) (*domain.TOCNodeResponse, error) {
 	ns := strings.TrimSpace(namespace)
 	if ns == "" {
 		ns = "default"
@@ -198,9 +221,32 @@ func (s *RAGService) GetKnowledgeTOC(ctx context.Context, namespace, currentPath
 	}
 
 	cleanPath := cleanPathRaw(currentPath)
-	entries, err := s.repo.ListNamespaceIndex(ctx, ns, cleanPath)
+	allEntries, _, err := s.getNamespaceEntriesCached(ctx, ns)
 	if err != nil {
 		return nil, err
+	}
+
+	entries := make([]domain.DocumentIndexEntry, 0, len(allEntries))
+	for _, e := range allEntries {
+		if !CanAccessDocument(scope, e.CategoryPath, e.CrossPaths, e.AllowedRoles) {
+			continue
+		}
+		if cleanPath == "" {
+			entries = append(entries, e)
+			continue
+		}
+		matched := e.CategoryPath == cleanPath || strings.HasPrefix(e.CategoryPath, cleanPath+"/")
+		if !matched {
+			for _, xp := range e.CrossPaths {
+				if xp == cleanPath || strings.HasPrefix(xp, cleanPath+"/") {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			entries = append(entries, e)
+		}
 	}
 
 	parentPath := ""
@@ -350,22 +396,72 @@ func renderTOCMarkdown(ns, currentPath string, total int, branches []domain.TOCB
 	return sb.String()
 }
 
-// SearchKnowledgeIndex searches only document titles, paths, summaries, and headings.
+// SearchKnowledgeIndex searches document metadata (admin/unscoped).
 func (s *RAGService) SearchKnowledgeIndex(ctx context.Context, namespace, query string, limit int) ([]domain.DocumentIndexEntry, error) {
-	return s.repo.SearchDocumentIndex(ctx, namespace, query, limit)
+	return s.SearchKnowledgeIndexScoped(ctx, namespace, query, limit, domain.AccessScope{BypassRBAC: true})
 }
 
-// ReadDocumentSections reconstructs clean logical sections from stored chunks by merging overlapping boundaries.
+// SearchKnowledgeIndexScoped searches document titles, paths, summaries, and headings filtered by `scope`.
+func (s *RAGService) SearchKnowledgeIndexScoped(ctx context.Context, namespace, query string, limit int, scope domain.AccessScope) ([]domain.DocumentIndexEntry, error) {
+	raw, err := s.repo.SearchDocumentIndex(ctx, namespace, query, limit*2)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.DocumentIndexEntry, 0, len(raw))
+	for _, e := range raw {
+		if CanAccessDocument(scope, e.CategoryPath, e.CrossPaths, e.AllowedRoles) {
+			out = append(out, e)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// ReadDocumentSections reconstructs clean logical sections from stored chunks (admin/unscoped).
 func (s *RAGService) ReadDocumentSections(ctx context.Context, documentID, headingFilter string) (*domain.DocumentSectionsResponse, error) {
+	return s.ReadDocumentSectionsScoped(ctx, documentID, headingFilter, domain.AccessScope{BypassRBAC: true})
+}
+
+// ReadDocumentSectionsScoped enforces RBAC scope before returning reconstructed logical sections.
+func (s *RAGService) ReadDocumentSectionsScoped(ctx context.Context, documentID, headingFilter string, scope domain.AccessScope) (*domain.DocumentSectionsResponse, error) {
 	doc, err := s.repo.GetDocument(ctx, documentID)
 	if err != nil {
 		return nil, err
+	}
+	if !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
+		return nil, domain.ErrForbiddenScope
 	}
 	chunks, err := s.repo.ListDocumentChunks(ctx, documentID)
 	if err != nil {
 		return nil, err
 	}
 
+	sections := buildDocumentSections(doc, chunks, headingFilter)
+
+	totalTokens := 0
+	for i := range sections {
+		totalTokens += sections[i].TokenEstimate
+	}
+
+	return &domain.DocumentSectionsResponse{
+		DocumentID:   doc.ID,
+		Title:        doc.Title,
+		Source:       doc.Source,
+		CategoryPath: doc.CategoryPath,
+		Summary:      doc.Summary,
+		TOCOutline:   doc.TOCOutline,
+		TotalTokens:  totalTokens,
+		Sections:     sections,
+	}, nil
+}
+
+func buildDocumentSections(doc *domain.Document, chunks []domain.Chunk, headingFilter string) []domain.DocumentSection {
+	overlap := 150
+	if doc != nil {
+		overlap = doc.ChunkOverlap
+	}
 	var sections []domain.DocumentSection
 	for _, ch := range chunks {
 		h := strings.TrimSpace(ch.Heading)
@@ -375,6 +471,9 @@ func (s *RAGService) ReadDocumentSections(ctx context.Context, documentID, headi
 		if len(sections) == 0 || sections[len(sections)-1].Heading != h {
 			sections = append(sections, domain.DocumentSection{
 				Heading:    h,
+				Symbol:     ch.Symbol,
+				LineStart:  ch.LineStart,
+				LineEnd:    ch.LineEnd,
 				Content:    ch.Content,
 				ChunkStart: ch.ChunkIndex,
 				ChunkEnd:   ch.ChunkIndex,
@@ -382,15 +481,18 @@ func (s *RAGService) ReadDocumentSections(ctx context.Context, documentID, headi
 			continue
 		}
 		last := &sections[len(sections)-1]
-		last.Content = mergeChunkOverlap(last.Content, ch.Content, doc.ChunkOverlap+40)
+		last.Content = mergeChunkOverlap(last.Content, ch.Content, overlap+40)
 		last.ChunkEnd = ch.ChunkIndex
+		if ch.LineEnd > last.LineEnd {
+			last.LineEnd = ch.LineEnd
+		}
 	}
 
 	filter := strings.ToLower(strings.TrimSpace(headingFilter))
 	if filter != "" {
 		var filtered []domain.DocumentSection
 		for _, sec := range sections {
-			if strings.Contains(strings.ToLower(sec.Heading), filter) {
+			if strings.Contains(strings.ToLower(sec.Heading), filter) || strings.Contains(strings.ToLower(sec.Symbol), filter) {
 				filtered = append(filtered, sec)
 			}
 		}
@@ -399,25 +501,14 @@ func (s *RAGService) ReadDocumentSections(ctx context.Context, documentID, headi
 		}
 	}
 
-	totalTokens := 0
 	for i := range sections {
 		est := (utf8.RuneCountInString(sections[i].Content) + 3) / 4
 		if est < 1 && sections[i].Content != "" {
 			est = 1
 		}
 		sections[i].TokenEstimate = est
-		totalTokens += est
 	}
-
-	return &domain.DocumentSectionsResponse{
-		DocumentID:   doc.ID,
-		Title:        doc.Title,
-		CategoryPath: doc.CategoryPath,
-		Summary:      doc.Summary,
-		TOCOutline:   doc.TOCOutline,
-		TotalTokens:  totalTokens,
-		Sections:     sections,
-	}, nil
+	return sections
 }
 
 // mergeChunkOverlap removes sliding-window duplicate text between consecutive chunks.
@@ -456,12 +547,53 @@ type treeRouteSelection struct {
 	} `json:"selected_docs"`
 }
 
+type treePick struct {
+	ID       string
+	Headings []string
+}
+
+func scoreIndexEntrySystem1(e domain.DocumentIndexEntry, tokens []string) (float64, []string) {
+	titleL := strings.ToLower(e.Title + " " + e.Source)
+	catL := strings.ToLower(e.CategoryPath + " " + strings.Join(e.CrossPaths, " "))
+	sumL := strings.ToLower(e.Summary + " " + e.SearchTokens)
+
+	score := 0.0
+	for _, tok := range tokens {
+		if strings.Contains(titleL, tok) {
+			score += 3.5
+		}
+		if strings.Contains(catL, tok) {
+			score += 2.2
+		}
+		if strings.Contains(sumL, tok) {
+			score += 1.5
+		}
+	}
+
+	var matchedHeadings []string
+	for _, h := range e.TOCOutline {
+		hl := strings.ToLower(h)
+		hScore := 0.0
+		for _, tok := range tokens {
+			if strings.Contains(hl, tok) {
+				hScore += 3.0
+			}
+		}
+		if hScore > 0 {
+			score += hScore
+			matchedHeadings = append(matchedHeadings, h)
+		}
+	}
+	return score, matchedHeadings
+}
+
 func (s *RAGService) retrieveViaTreeIndex(
 	ctx context.Context,
 	req domain.QueryRequest,
 	chatProv domain.AIProvider,
+	scope domain.AccessScope,
 ) ([]domain.RetrievedChunk, []string, int, error) {
-	rootTOC, err := s.GetKnowledgeTOC(ctx, req.Namespace, "", 50)
+	rootTOC, err := s.GetKnowledgeTOCScoped(ctx, req.Namespace, "", 50, scope)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -471,160 +603,303 @@ func (s *RAGService) retrieveViaTreeIndex(
 
 	maxTokens := req.MaxContextTokens
 	if maxTokens <= 0 {
-		maxTokens = 4000
+		maxTokens = s.defaultMaxContextTokens
+	}
+	if maxTokens <= 0 {
+		maxTokens = 2200
+	}
+	if scope.MaxContextTokens > 0 && scope.MaxContextTokens < maxTokens {
+		maxTokens = scope.MaxContextTokens
+	}
+
+	allCached, _, _ := s.getNamespaceEntriesCached(ctx, req.Namespace)
+	permitted := make([]domain.DocumentIndexEntry, 0, len(allCached))
+	entryByID := make(map[string]domain.DocumentIndexEntry, len(allCached))
+	for _, e := range allCached {
+		if CanAccessDocument(scope, e.CategoryPath, e.CrossPaths, e.AllowedRoles) {
+			permitted = append(permitted, e)
+			entryByID[e.ID] = e
+		}
+	}
+	if len(permitted) == 0 {
+		return []domain.RetrievedChunk{}, []string{"/ (empty)"}, 0, nil
 	}
 
 	var trace []string
-	var chosen []struct {
-		ID       string
-		Headings []string
+	var chosen []treePick
+
+	// Step 1: System-1 Zero-LLM Deterministic Gate
+	rawTokens := strings.Fields(strings.ToLower(req.Query + " " + chunker.SplitCodeIdentifiers(req.Query)))
+	seenTok := make(map[string]struct{})
+	var qTokens []string
+	for _, t := range rawTokens {
+		if len(t) < 2 {
+			continue
+		}
+		if _, ok := seenTok[t]; ok {
+			continue
+		}
+		seenTok[t] = struct{}{}
+		qTokens = append(qTokens, t)
 	}
 
-	if rootTOC.TotalDocsInSubtree <= 35 {
-		// Fast-path: single-hop full catalog index selection
-		allDocs, err := s.repo.ListNamespaceIndex(ctx, req.Namespace, "")
-		if err != nil {
-			return nil, nil, 0, err
+	type sys1Hit struct {
+		entry    domain.DocumentIndexEntry
+		score    float64
+		headings []string
+	}
+	var sysHits []sys1Hit
+	for _, e := range permitted {
+		sc, mh := scoreIndexEntrySystem1(e, qTokens)
+		if sc > 0 {
+			sysHits = append(sysHits, sys1Hit{entry: e, score: sc, headings: mh})
 		}
-		var cat strings.Builder
-		for _, d := range allDocs {
-			cat.WriteString(fmt.Sprintf("- [%s] (%s) %s — %s | Headings: %s\n",
-				d.ID, d.CategoryPath, d.Title, d.Summary, strings.Join(d.TOCOutline, ", ")))
-		}
-		trace = append(trace, fmt.Sprintf("/ (fast-path %d docs)", len(allDocs)))
-		prompt := fmt.Sprintf(
-			"Select up to %d most relevant document IDs (and optional specific heading names) to answer the question.\n\nCATALOG:\n%s\nQUESTION:\n%s\n\nRespond ONLY with JSON: {\"selected_docs\":[{\"id\":\"doc_...\",\"headings\":[\"...\"]}]}",
-			req.TopK, cat.String(), req.Query,
-		)
-		if res, err := chatProv.Chat(ctx, domain.ChatRequest{
-			Model:        req.Model,
-			SystemPrompt: "You are a precise knowledge index router. Return JSON only.",
-			Messages:     []domain.ChatMessage{{Role: "user", Content: prompt}},
-			Temperature:  0,
-		}); err == nil {
-			var sel treeRouteSelection
-			if json.Unmarshal([]byte(extractJSONObject(res.Content)), &sel) == nil {
-				for _, sd := range sel.SelectedDocs {
-					if sd.ID != "" {
-						chosen = append(chosen, struct {
-							ID       string
-							Headings []string
-						}{ID: sd.ID, Headings: sd.Headings})
-					}
-				}
-			}
-		}
-	} else {
-		// Multi-hop B-Tree TOC walk (scales to 10,000+ docs)
-		currentPath := ""
-		hints, _ := s.SearchKnowledgeIndex(ctx, req.Namespace, req.Query, 8)
-		var hintBuf strings.Builder
-		for _, h := range hints {
-			hintBuf.WriteString(fmt.Sprintf("- [%s] (%s) %s — %s\n", h.ID, h.CategoryPath, h.Title, h.Summary))
-		}
+	}
+	sort.Slice(sysHits, func(i, j int) bool { return sysHits[i].score > sysHits[j].score })
 
-		for hop := 0; hop < 3; hop++ {
-			node, err := s.GetKnowledgeTOC(ctx, req.Namespace, currentPath, 50)
-			if err != nil {
+	if len(sysHits) > 0 && (sysHits[0].score >= 6.0 || (len(sysHits[0].headings) > 0 && sysHits[0].score >= 4.5)) {
+		for i := 0; i < len(sysHits) && i < req.TopK; i++ {
+			if i > 0 && sysHits[i].score < sysHits[0].score*0.45 {
 				break
 			}
-			label := "/" + currentPath
-			if currentPath == "" {
-				label = "/"
-			}
-			trace = append(trace, label)
+			chosen = append(chosen, treePick{ID: sysHits[i].entry.ID, Headings: sysHits[i].headings})
+		}
+		trace = append(trace, fmt.Sprintf("system1-deterministic-route (%d docs, 0 router tokens)", len(chosen)))
+	}
 
-			prompt := fmt.Sprintf(
-				"Navigate the Knowledge Base TOC to answer the question. Either pick `drill_path` (one of the Sub-Branches) to inspect deeper, OR select up to %d `selected_docs` IDs.\n\n%s\nINDEX HINTS:\n%s\nQUESTION:\n%s\n\nRespond ONLY with JSON: {\"drill_path\":\"\",\"selected_docs\":[{\"id\":\"...\",\"headings\":[\"...\"]}]}",
-				req.TopK, node.TOCMarkdown, hintBuf.String(), req.Query,
-			)
-			res, err := chatProv.Chat(ctx, domain.ChatRequest{
-				Model:        req.Model,
-				SystemPrompt: "You are a hierarchical knowledge tree navigator. Return JSON only.",
-				Messages:     []domain.ChatMessage{{Role: "user", Content: prompt}},
-				Temperature:  0,
-			})
-			if err != nil {
-				break
-			}
-			var sel treeRouteSelection
-			if json.Unmarshal([]byte(extractJSONObject(res.Content)), &sel) != nil {
-				break
-			}
-			for _, sd := range sel.SelectedDocs {
-				if sd.ID != "" {
-					chosen = append(chosen, struct {
-						ID       string
-						Headings []string
-					}{ID: sd.ID, Headings: sd.Headings})
+	// Step 2: Optional external DecisionClassifier (e.g. Laya HTTP sidecar)
+	if len(chosen) == 0 && s.classifier != nil {
+		if selIDs, conf, err := s.classifier.SelectDocuments(ctx, req.Query, permitted, req.TopK); err == nil && conf >= 0.5 && len(selIDs) > 0 {
+			for _, id := range selIDs {
+				if _, ok := entryByID[id]; ok {
+					chosen = append(chosen, treePick{ID: id})
 				}
 			}
 			if len(chosen) > 0 {
-				break
+				trace = append(trace, "classifier:"+s.classifier.Name())
 			}
-			nextPath := cleanPathRaw(sel.DrillPath)
-			validBranch := false
-			for _, b := range node.Branches {
-				if b.Path == nextPath {
-					validBranch = true
-					break
-				}
-			}
-			if !validBranch || nextPath == "" || nextPath == currentPath {
-				break
-			}
-			currentPath = nextPath
 		}
 	}
 
-	// Deterministic fallback if LLM router returned no valid document IDs
+	// Step 3: Lightweight LLM Router fallback only when System-1 gate is ambiguous
+	routerModel := strings.TrimSpace(req.RouterModel)
+	if routerModel == "" {
+		routerModel = s.defaultRouterModel
+	}
+	if routerModel == "" {
+		routerModel = req.Model
+	}
+
+	if len(chosen) == 0 && chatProv != nil {
+		if len(permitted) <= 35 {
+			var cat strings.Builder
+			for _, d := range permitted {
+				cat.WriteString(fmt.Sprintf("- [%s] (%s) %s — %s | Headings: %s\n",
+					d.ID, d.CategoryPath, d.Title, d.Summary, strings.Join(d.TOCOutline, ", ")))
+			}
+			trace = append(trace, fmt.Sprintf("/ (fast-path %d docs)", len(permitted)))
+			prompt := fmt.Sprintf(
+				"Select up to %d most relevant document IDs (and optional specific heading names) to answer the question.\n\nCATALOG:\n%s\nQUESTION:\n%s\n\nRespond ONLY with JSON: {\"selected_docs\":[{\"id\":\"doc_...\",\"headings\":[\"...\"]}]}",
+				req.TopK, cat.String(), req.Query,
+			)
+			if res, err := chatProv.Chat(ctx, domain.ChatRequest{
+				Model:        routerModel,
+				SystemPrompt: "You are a precise knowledge index router. Return JSON only.",
+				Messages:     []domain.ChatMessage{{Role: "user", Content: prompt}},
+				Temperature:  0,
+				MaxTokens:    180,
+			}); err == nil {
+				var sel treeRouteSelection
+				if json.Unmarshal([]byte(extractJSONObject(res.Content)), &sel) == nil {
+					for _, sd := range sel.SelectedDocs {
+						if _, ok := entryByID[sd.ID]; ok {
+							chosen = append(chosen, treePick{ID: sd.ID, Headings: sd.Headings})
+						}
+					}
+				}
+			}
+		} else {
+			currentPath := ""
+			hints, _ := s.SearchKnowledgeIndexScoped(ctx, req.Namespace, req.Query, 8, scope)
+			var hintBuf strings.Builder
+			for _, h := range hints {
+				hintBuf.WriteString(fmt.Sprintf("- [%s] (%s) %s — %s\n", h.ID, h.CategoryPath, h.Title, h.Summary))
+			}
+
+			for hop := 0; hop < 3; hop++ {
+				node, err := s.GetKnowledgeTOCScoped(ctx, req.Namespace, currentPath, 50, scope)
+				if err != nil {
+					break
+				}
+				label := "/" + currentPath
+				if currentPath == "" {
+					label = "/"
+				}
+				trace = append(trace, label)
+
+				prompt := fmt.Sprintf(
+					"Navigate the Knowledge Base TOC to answer the question. Either pick `drill_path` (one of the Sub-Branches) to inspect deeper, OR select up to %d `selected_docs` IDs.\n\n%s\nINDEX HINTS:\n%s\nQUESTION:\n%s\n\nRespond ONLY with JSON: {\"drill_path\":\"\",\"selected_docs\":[{\"id\":\"...\",\"headings\":[\"...\"]}]}",
+					req.TopK, node.TOCMarkdown, hintBuf.String(), req.Query,
+				)
+				res, err := chatProv.Chat(ctx, domain.ChatRequest{
+					Model:        routerModel,
+					SystemPrompt: "You are a hierarchical knowledge tree navigator. Return JSON only.",
+					Messages:     []domain.ChatMessage{{Role: "user", Content: prompt}},
+					Temperature:  0,
+					MaxTokens:    180,
+				})
+				if err != nil {
+					break
+				}
+				var sel treeRouteSelection
+				if json.Unmarshal([]byte(extractJSONObject(res.Content)), &sel) != nil {
+					break
+				}
+				for _, sd := range sel.SelectedDocs {
+					if _, ok := entryByID[sd.ID]; ok {
+						chosen = append(chosen, treePick{ID: sd.ID, Headings: sd.Headings})
+					}
+				}
+				if len(chosen) > 0 {
+					break
+				}
+				nextPath := cleanPathRaw(sel.DrillPath)
+				validBranch := false
+				for _, b := range node.Branches {
+					if b.Path == nextPath {
+						validBranch = true
+						break
+					}
+				}
+				if !validBranch || nextPath == "" || nextPath == currentPath {
+					break
+				}
+				currentPath = nextPath
+			}
+		}
+	}
+
+	// Step 4: Deterministic index-search fallback
 	if len(chosen) == 0 {
-		hits, _ := s.SearchKnowledgeIndex(ctx, req.Namespace, req.Query, req.TopK)
-		for _, h := range hits {
-			chosen = append(chosen, struct {
-				ID       string
-				Headings []string
-			}{ID: h.ID})
+		for i := 0; i < len(sysHits) && i < req.TopK; i++ {
+			chosen = append(chosen, treePick{ID: sysHits[i].entry.ID, Headings: sysHits[i].headings})
+		}
+		if len(chosen) == 0 {
+			hits, _ := s.SearchKnowledgeIndexScoped(ctx, req.Namespace, req.Query, req.TopK, scope)
+			for _, h := range hits {
+				chosen = append(chosen, treePick{ID: h.ID})
+			}
 		}
 		if len(chosen) > 0 {
 			trace = append(trace, "index-search-fallback")
 		}
 	}
 
+	if len(chosen) == 0 {
+		return []domain.RetrievedChunk{}, trace, 0, nil
+	}
+
+	// Step 5: Single Batch SQL fetch (eliminates N+1 queries) + Multi-Heading Match + Overflow Protection
+	docIDs := make([]string, 0, len(chosen))
+	seenDoc := make(map[string]struct{}, len(chosen))
+	for _, p := range chosen {
+		if _, dup := seenDoc[p.ID]; !dup {
+			seenDoc[p.ID] = struct{}{}
+			docIDs = append(docIDs, p.ID)
+		}
+	}
+	chunksByDoc, err := s.repo.ListChunksByDocuments(ctx, docIDs)
+	if err != nil {
+		return nil, trace, 0, err
+	}
+
 	var citations []domain.RetrievedChunk
 	totalTokens := 0
-	seenDoc := make(map[string]struct{})
 	for _, pick := range chosen {
-		if _, dup := seenDoc[pick.ID]; dup {
+		docChunks := chunksByDoc[pick.ID]
+		if len(docChunks) == 0 {
 			continue
 		}
-		seenDoc[pick.ID] = struct{}{}
-		hFilter := ""
+		entry := entryByID[pick.ID]
+		pseudoDoc := &domain.Document{ID: pick.ID, Title: entry.Title, Source: entry.Source, ChunkOverlap: s.defaultChunkOverlap}
+
+		sections := buildDocumentSections(pseudoDoc, docChunks, "")
+		// Multi-heading match across ALL pick.Headings
+		var matched []domain.DocumentSection
 		if len(pick.Headings) > 0 {
-			hFilter = pick.Headings[0]
+			for _, sec := range sections {
+				secH := strings.ToLower(sec.Heading)
+				secS := strings.ToLower(sec.Symbol)
+				for _, want := range pick.Headings {
+					w := strings.ToLower(strings.TrimSpace(strings.TrimLeft(want, "#")))
+					if w != "" && (strings.Contains(secH, w) || strings.Contains(secS, w)) {
+						matched = append(matched, sec)
+						break
+					}
+				}
+			}
 		}
-		secResp, err := s.ReadDocumentSections(ctx, pick.ID, hFilter)
-		if err != nil {
+
+		trace = append(trace, "doc:"+pick.ID)
+
+		// Anti-overflow: if no specific heading matched (or section > 900 tokens), rank chunks by query overlap
+		useSections := matched
+		if len(useSections) == 0 {
+			ranked := rankChunksByTokens(docChunks, qTokens)
+			for _, ch := range ranked {
+				if totalTokens > 0 && totalTokens+ch.TokenEstimate > maxTokens {
+					break
+				}
+				totalTokens += ch.TokenEstimate
+				citations = append(citations, domain.RetrievedChunk{Chunk: ch, RRFScore: 1.0})
+				if totalTokens >= maxTokens {
+					break
+				}
+			}
 			continue
 		}
-		trace = append(trace, "doc:"+secResp.DocumentID)
-		for _, sec := range secResp.Sections {
+
+		for _, sec := range useSections {
+			if sec.TokenEstimate > 900 {
+				ranked := rankChunksByTokens(docChunks, qTokens)
+				for _, ch := range ranked {
+					if !strings.EqualFold(strings.TrimSpace(ch.Heading), strings.TrimSpace(sec.Heading)) {
+						continue
+					}
+					if totalTokens > 0 && totalTokens+ch.TokenEstimate > maxTokens {
+						break
+					}
+					totalTokens += ch.TokenEstimate
+					citations = append(citations, domain.RetrievedChunk{Chunk: ch, RRFScore: 1.0})
+					if totalTokens >= maxTokens {
+						break
+					}
+				}
+				continue
+			}
 			if totalTokens > 0 && totalTokens+sec.TokenEstimate > maxTokens {
 				break
 			}
 			totalTokens += sec.TokenEstimate
 			citations = append(citations, domain.RetrievedChunk{
 				Chunk: domain.Chunk{
-					DocumentID:    secResp.DocumentID,
-					DocumentTitle: secResp.Title,
+					DocumentID:    pick.ID,
+					DocumentTitle: entry.Title,
+					Source:        entry.Source,
 					Namespace:     req.Namespace,
 					ChunkIndex:    sec.ChunkStart,
 					Heading:       sec.Heading,
+					Symbol:        sec.Symbol,
+					LineStart:     sec.LineStart,
+					LineEnd:       sec.LineEnd,
 					Content:       sec.Content,
 					TokenEstimate: sec.TokenEstimate,
 				},
 				RRFScore: 1.0,
 			})
+			if totalTokens >= maxTokens {
+				break
+			}
 		}
 		if totalTokens >= maxTokens {
 			break
@@ -632,6 +907,34 @@ func (s *RAGService) retrieveViaTreeIndex(
 	}
 
 	return citations, trace, totalTokens, nil
+}
+
+func rankChunksByTokens(chunks []domain.Chunk, qTokens []string) []domain.Chunk {
+	type sc struct {
+		ch    domain.Chunk
+		score int
+	}
+	list := make([]sc, 0, len(chunks))
+	for _, ch := range chunks {
+		hay := strings.ToLower(ch.Heading + " " + ch.Symbol + " " + ch.SearchTokens + " " + ch.Content)
+		s := 0
+		for _, tok := range qTokens {
+			if strings.Contains(hay, tok) {
+				s++
+			}
+		}
+		list = append(list, sc{ch: ch, score: s})
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].score > list[j].score })
+	out := make([]domain.Chunk, 0, len(list))
+	limit := 4
+	if len(list) < limit {
+		limit = len(list)
+	}
+	for i := 0; i < limit; i++ {
+		out = append(out, list[i].ch)
+	}
+	return out
 }
 
 func extractJSONObject(s string) string {
