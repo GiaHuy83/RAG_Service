@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,18 @@ func NormalizeCallerRoles(roles []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// NamespaceAllowed verifies that a namespace-locked scope token cannot read documents across namespaces.
+func NamespaceAllowed(scope domain.AccessScope, docNamespace string) bool {
+	if scope.BypassRBAC || strings.TrimSpace(scope.LockedNamespace) == "" {
+		return true
+	}
+	ns := strings.TrimSpace(docNamespace)
+	if ns == "" {
+		ns = "default"
+	}
+	return ns == strings.TrimSpace(scope.LockedNamespace)
 }
 
 // CanAccessDocument verifies whether `scope` may read a document given its allowed_roles and category_path/cross_paths.
@@ -151,7 +164,8 @@ func ScopeCacheKey(scope domain.AccessScope) string {
 	}
 	raw := strings.Join(scope.CallerRoles, ",") + "|" +
 		strings.Join(scope.AllowedPrefixes, ",") + "|" +
-		strings.Join(scope.DeniedPrefixes, ",") + "|" + allowWeb
+		strings.Join(scope.DeniedPrefixes, ",") + "|" +
+		allowWeb + "|" + strconv.Itoa(scope.MaxContextTokens)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:8])
 }
@@ -283,6 +297,7 @@ func VerifyScopeToken(token, secret string) (*domain.AccessScope, string, error)
 		CallerRoles:     NormalizeCallerRoles(claims.Roles),
 		AllowedPrefixes: claims.AllowedPrefixes,
 		DeniedPrefixes:  claims.DeniedPrefixes,
+		LockedNamespace: claims.Namespace,
 		BypassRBAC:      false,
 	}, claims.Namespace, nil
 }

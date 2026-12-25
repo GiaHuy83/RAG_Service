@@ -435,7 +435,14 @@ func (s *RAGService) ReadDocumentSectionsScoped(ctx context.Context, documentID,
 	if err != nil {
 		return nil, err
 	}
-	if !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
+	if !NamespaceAllowed(scope, doc.Namespace) {
+		return nil, domain.ErrForbiddenScope
+	}
+	effScope, err := s.ResolveEffectiveScope(ctx, doc.Namespace, nil, &scope)
+	if err != nil {
+		return nil, err
+	}
+	if !CanAccessDocument(effScope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
 		return nil, domain.ErrForbiddenScope
 	}
 	chunks, err := s.repo.ListDocumentChunks(ctx, documentID)
@@ -674,15 +681,16 @@ func (s *RAGService) retrieveViaTreeIndex(
 	}
 
 	// Step 2: Optional external DecisionClassifier (e.g. Laya HTTP sidecar)
-	if len(chosen) == 0 && s.classifier != nil {
-		if selIDs, conf, err := s.classifier.SelectDocuments(ctx, req.Query, permitted, req.TopK); err == nil && conf >= 0.5 && len(selIDs) > 0 {
+	classifier := s.getClassifier()
+	if len(chosen) == 0 && classifier != nil {
+		if selIDs, conf, err := classifier.SelectDocuments(ctx, req.Query, permitted, req.TopK); err == nil && conf >= 0.5 && len(selIDs) > 0 {
 			for _, id := range selIDs {
 				if _, ok := entryByID[id]; ok {
 					chosen = append(chosen, treePick{ID: id})
 				}
 			}
 			if len(chosen) > 0 {
-				trace = append(trace, "classifier:"+s.classifier.Name())
+				trace = append(trace, "classifier:"+classifier.Name())
 			}
 		}
 	}

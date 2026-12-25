@@ -110,7 +110,7 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_hnsw
 
 -- 3. Dynamic AI Provider & Web Search Credentials (Hot-reloaded via /console)
 CREATE TABLE IF NOT EXISTS rag.provider_configs (
-    provider         TEXT PRIMARY KEY CHECK (provider IN ('gemini', 'openai', 'claude', 'openai_compat', 'web_search', 'classifier')),
+    provider         TEXT PRIMARY KEY CHECK (provider IN ('gemini', 'openai', 'claude', 'openai_compat', 'web_search', 'classifier', 'file_service')),
     enabled          BOOLEAN NOT NULL DEFAULT FALSE,
     is_default_chat  BOOLEAN NOT NULL DEFAULT FALSE,
     is_default_embed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS rag.provider_configs (
 
 ALTER TABLE rag.provider_configs DROP CONSTRAINT IF EXISTS provider_configs_provider_check;
 ALTER TABLE rag.provider_configs ADD CONSTRAINT provider_configs_provider_check
-    CHECK (provider IN ('gemini', 'openai', 'claude', 'openai_compat', 'web_search', 'classifier'));
+    CHECK (provider IN ('gemini', 'openai', 'claude', 'openai_compat', 'web_search', 'classifier', 'file_service'));
 
 -- 4. Role-Based Access Policies (RBAC Scope Guardrails)
 CREATE TABLE IF NOT EXISTS rag.role_policies (

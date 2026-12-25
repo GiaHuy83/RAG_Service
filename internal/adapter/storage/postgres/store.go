@@ -699,7 +699,6 @@ func (s *Store) HybridSearchScoped(ctx context.Context, namespace, queryText str
 	}
 
 	roleFilter := `($6::bool OR allowed_roles @> '["*"]'::jsonb OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(allowed_roles) r WHERE r = ANY($5)))`
-	roleFilterJoined := `($6::bool OR c.allowed_roles @> '["*"]'::jsonb OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.allowed_roles) r WHERE r = ANY($5)))`
 
 	var hits []domain.RetrievedChunk
 	var err error
@@ -743,6 +742,7 @@ func (s *Store) HybridSearchScoped(ctx context.Context, namespace, queryText str
 		)
 		hits, err = s.scanRetrieved(s.db.QueryContext(ctx, q, ns, queryText, topK*4, fetchLimit, pq.Array(rolesArg), scope.BypassRBAC, vecLit))
 	} else {
+		roleFilterFTS := `($4::bool OR c.allowed_roles @> '["*"]'::jsonb OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(c.allowed_roles) r WHERE r = ANY($3)))`
 		qFTS := fmt.Sprintf(`
 			SELECT c.id, c.document_id, d.title, d.source, d.category_path, c.namespace, c.chunk_index, c.heading,
 			       c.symbol, c.line_start, c.line_end, c.content, c.allowed_roles, c.token_estimate,
@@ -757,9 +757,8 @@ func (s *Store) HybridSearchScoped(ctx context.Context, namespace, queryText str
 				OR c.content ILIKE '%%' || $2 || '%%'
 			)
 			ORDER BY krank DESC, c.chunk_index ASC
-			LIMIT $4`, s.tbl("chunks"), s.tbl("documents"), roleFilterJoined)
-		_ = topK * 4
-		hits, err = s.scanRetrieved(s.db.QueryContext(ctx, qFTS, ns, queryText, topK*4, fetchLimit, pq.Array(rolesArg), scope.BypassRBAC))
+			LIMIT $5`, s.tbl("chunks"), s.tbl("documents"), roleFilterFTS)
+		hits, err = s.scanRetrieved(s.db.QueryContext(ctx, qFTS, ns, queryText, pq.Array(rolesArg), scope.BypassRBAC, fetchLimit))
 	}
 	if err != nil {
 		return nil, err

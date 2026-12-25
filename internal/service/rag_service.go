@@ -48,6 +48,8 @@ type RAGService struct {
 	embedCache *EmbeddingLRU
 	queryCache *QueryResponseLRU
 	webSearch  *websearch.Manager
+
+	configMu   sync.RWMutex
 	classifier domain.DecisionClassifier
 	fileClient domain.FileStorageClient
 }
@@ -93,17 +95,34 @@ func (s *RAGService) WithWebSearch(ws *websearch.Manager) *RAGService {
 }
 
 func (s *RAGService) WithClassifier(cl domain.DecisionClassifier) *RAGService {
+	s.configMu.Lock()
 	s.classifier = cl
+	s.configMu.Unlock()
 	return s
 }
 
 func (s *RAGService) WithFileClient(fc domain.FileStorageClient) *RAGService {
+	s.configMu.Lock()
 	s.fileClient = fc
+	s.configMu.Unlock()
 	return s
 }
 
+func (s *RAGService) getClassifier() domain.DecisionClassifier {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.classifier
+}
+
+func (s *RAGService) getFileClient() domain.FileStorageClient {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.fileClient
+}
+
 func (s *RAGService) FileStorageEnabled() bool {
-	return s.fileClient != nil && s.fileClient.Enabled()
+	fc := s.getFileClient()
+	return fc != nil && fc.Enabled()
 }
 
 func (s *RAGService) WithDefaults(routerModel string, maxContextTokens int) *RAGService {
@@ -161,11 +180,16 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 	} else if req.ChunkSize < 800 || req.ChunkSize > 1200 {
 		return nil, fmt.Errorf("%w: chunk_size must be between 800 and 1200 characters (got %d)", domain.ErrInvalidInput, req.ChunkSize)
 	}
-	if req.ChunkOverlap <= 0 {
-		req.ChunkOverlap = s.defaultChunkOverlap
+	overlap := s.defaultChunkOverlap
+	if req.ChunkOverlap != nil {
+		if *req.ChunkOverlap < 0 {
+			overlap = s.defaultChunkOverlap
+		} else {
+			overlap = *req.ChunkOverlap
+		}
 	}
-	if req.ChunkOverlap >= req.ChunkSize {
-		req.ChunkOverlap = req.ChunkSize / 5
+	if overlap >= req.ChunkSize {
+		overlap = req.ChunkSize / 5
 	}
 
 	sum := sha256.Sum256([]byte(req.Content))
@@ -183,7 +207,7 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 
 	segments := chunker.Split(req.Content, chunker.Options{
 		ChunkSize:    req.ChunkSize,
-		ChunkOverlap: req.ChunkOverlap,
+		ChunkOverlap: overlap,
 		Filename:     req.Source,
 		ContentType:  req.ContentType,
 	})
@@ -282,7 +306,7 @@ func (s *RAGService) IngestDocument(ctx context.Context, req domain.IngestDocume
 		ChunkCount:    len(chunks),
 		CharCount:     utf8.RuneCountInString(req.Content),
 		ChunkSize:     req.ChunkSize,
-		ChunkOverlap:  req.ChunkOverlap,
+		ChunkOverlap:  overlap,
 		EmbedProvider: embedProviderName,
 		CategoryPath:  catPath,
 		CrossPaths:    crossPaths,
@@ -859,7 +883,14 @@ func (s *RAGService) ListDocumentChunksScoped(ctx context.Context, documentID st
 	if err != nil {
 		return nil, err
 	}
-	if !CanAccessDocument(scope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
+	if !NamespaceAllowed(scope, doc.Namespace) {
+		return nil, domain.ErrForbiddenScope
+	}
+	effScope, err := s.ResolveEffectiveScope(ctx, doc.Namespace, nil, &scope)
+	if err != nil {
+		return nil, err
+	}
+	if !CanAccessDocument(effScope, doc.CategoryPath, doc.CrossPaths, doc.AllowedRoles) {
 		return nil, domain.ErrForbiddenScope
 	}
 	return s.repo.ListDocumentChunks(ctx, documentID)
@@ -1012,20 +1043,24 @@ func (s *RAGService) applyProviderConfig(rec domain.ProviderConfigRecord) {
 		return
 	}
 	if rec.Provider == "classifier" {
-		if !rec.Enabled || strings.TrimSpace(rec.Config["base_url"]) == "" {
-			s.classifier = nil
-		} else {
-			s.classifier = laya.New(rec.Config["base_url"], rec.Config["api_key"], nil)
+		var nextClassifier domain.DecisionClassifier
+		if rec.Enabled && strings.TrimSpace(rec.Config["base_url"]) != "" {
+			nextClassifier = laya.New(rec.Config["base_url"], rec.Config["api_key"], nil)
 		}
+		s.configMu.Lock()
+		s.classifier = nextClassifier
+		s.configMu.Unlock()
 		s.logger.Info("classifier provider hot-reloaded", "enabled", rec.Enabled)
 		return
 	}
 	if rec.Provider == "file_service" {
-		if !rec.Enabled || strings.TrimSpace(rec.Config["api_gateway_base_url"]) == "" || strings.TrimSpace(rec.Config["api_key"]) == "" {
-			s.fileClient = nil
-		} else {
-			s.fileClient = filesvc.New(rec.Config["api_gateway_base_url"], rec.Config["path_prefix"], rec.Config["api_key"], nil)
+		var nextFC domain.FileStorageClient
+		if rec.Enabled && strings.TrimSpace(rec.Config["api_gateway_base_url"]) != "" && strings.TrimSpace(rec.Config["api_key"]) != "" {
+			nextFC = filesvc.New(rec.Config["api_gateway_base_url"], rec.Config["path_prefix"], rec.Config["api_key"], nil)
 		}
+		s.configMu.Lock()
+		s.fileClient = nextFC
+		s.configMu.Unlock()
 		s.logger.Info("file_service provider hot-reloaded", "enabled", s.FileStorageEnabled())
 		return
 	}
