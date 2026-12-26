@@ -365,6 +365,45 @@ func TestRAGService_PDFNativeAndVisionOCRPipeline(t *testing.T) {
 	if imgResp.ExtractionMethod != "vision_ai_ocr" || visionCalls != 2 || lastMIME != "image/png" {
 		t.Fatalf("expected vision_ai_ocr on image/png, got method=%s calls=%d mime=%s", imgResp.ExtractionMethod, visionCalls, lastMIME)
 	}
+
+	// 4. UpsertBySource Pre-OCR Dedupe: repeat auto skips OCR, while force_ocr bypasses native cache
+	upsertNative, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:       "native-policy.pdf",
+		Data:           nativePDF,
+		Namespace:      "docs",
+		Source:         "policies/native-policy.pdf",
+		UpsertBySource: true,
+		EmbedProvider:  "none",
+		OCRMode:        "auto",
+	})
+	if err != nil || upsertNative.ExtractionMethod != "pdf_native_text" || visionCalls != 2 {
+		t.Fatalf("initial upsert native failed: method=%v calls=%d err=%v", upsertNative, visionCalls, err)
+	}
+	repeatAuto, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:       "native-policy.pdf",
+		Data:           nativePDF,
+		Namespace:      "docs",
+		Source:         "policies/native-policy.pdf",
+		UpsertBySource: true,
+		EmbedProvider:  "none",
+		OCRMode:        "auto",
+	})
+	if err != nil || repeatAuto.Document.ID != upsertNative.Document.ID || visionCalls != 2 {
+		t.Fatalf("repeat auto upsert should hit pre-OCR dedupe cache: calls=%d err=%v", visionCalls, err)
+	}
+	forcedUpgrade, err := svc.IngestFile(ctx, domain.IngestFileRequest{
+		Filename:       "native-policy.pdf",
+		Data:           nativePDF,
+		Namespace:      "docs",
+		Source:         "policies/native-policy.pdf",
+		UpsertBySource: true,
+		EmbedProvider:  "none",
+		OCRMode:        "force_ocr",
+	})
+	if err != nil || forcedUpgrade.ExtractionMethod != "vision_ai_ocr" || visionCalls != 3 {
+		t.Fatalf("expected force_ocr upsert to bypass native cache and run Vision OCR: method=%s calls=%d err=%v",
+			forcedUpgrade.ExtractionMethod, visionCalls, err)
+	}
 }
 
 func TestRAGService_System1ZeroLLMRouter_Dedupe_CodeSync_RBAC_And_WebToggle(t *testing.T) {
